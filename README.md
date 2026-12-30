@@ -60,7 +60,7 @@ Then restart Obsidian and enable Syncwell under Settings → Community plugins.
 
 1. Find your **kDrive ID**: open kDrive in your browser; it is the number after `/drive/` in the URL.
 2. Create an **API token** in the Infomaniak Manager (Profile → Developer → API tokens) with the **kDrive** scope. This is *not* an application password.
-3. In Obsidian, open Settings → Syncwell, choose **kDrive**, and enter the kDrive ID, the API token and the remote folder to sync with (e.g. `/Private/notes`).
+3. In Obsidian, open Settings → Syncwell, choose **kDrive**, and enter the kDrive ID, the API token and the remote folder to sync with (e.g. `/Private/notes`). Use **Test connection** to check them, or **Create folder** to also create a missing remote folder. The token is stored unencrypted in the vault's plugin folder (`data.json`), which Syncwell never syncs. Changing the kDrive ID or remote folder later makes the next sync a first sync: files that differ are kept as both versions and nothing is deleted.
 4. Run a **dry run** first and check the planned changes before your first real sync.
 
 Limitations:
@@ -90,9 +90,9 @@ When in doubt, Syncwell keeps data rather than deleting it.
 ```
 src/
   main.ts            Obsidian plugin entry point and commands
-  settings.ts        Settings tab
+  settings.ts        Settings type, defaults and migration
   engine/            Backend-independent sync engine (state, diffing, conflicts, safety checks)
-  ui/                Modals and other Obsidian UI (e.g. the safety brake confirmation)
+  ui/                Settings tab, modals and other Obsidian UI (e.g. the safety brake confirmation)
   backends/
     backend.ts       Backend interface
     kdrive/          Infomaniak kDrive backend
