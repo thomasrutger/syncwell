@@ -1,0 +1,31 @@
+{
+	"name": "syncwell",
+	"version": "0.0.1",
+	"private": true,
+	"description": "Two-way vault sync for Obsidian with pluggable storage backends.",
+	"main": "main.js",
+	"scripts": {
+		"dev": "node esbuild.config.mjs",
+		"build": "tsc && node esbuild.config.mjs production",
+		"lint": "biome check .",
+		"format": "biome check --write .",
+		"test": "vitest run"
+	},
+	"keywords": [
+		"obsidian",
+		"sync",
+		"kdrive"
+	],
+	"author": "thomasrutger",
+	"license": "Apache-2.0",
+	"devDependencies": {
+		"@biomejs/biome": "^2.6.12",
+		"@types/node": "^26.6.12",
+		"builtin-modules": "^3.3.0",
+		"esbuild": "^0.28.2",
+		"obsidian": "^1.16.0",
+		"tslib": "^2.9.1",
+		"typescript": "^7.1.2",
+		"vitest": "^5.1.2"
+	}
+}
