@@ -1,0 +1,323 @@
+import type { HttpRequest, HttpResponse, KDriveFile } from "./client";
+
+/** Drive id served by {@link FakeKDrive}. */
+export const FAKE_DRIVE_ID = "42";
+/** Token {@link FakeKDrive} accepts. */
+export const FAKE_TOKEN = "secret";
+const DOWNLOAD_HOST = "https://download.example";
+
+interface Node {
+	id: number;
+	name: string;
+	type: "dir" | "file";
+	parent: number;
+	trashed: boolean;
+	content: Uint8Array;
+	lastModifiedAt: number;
+}
+
+export interface FakeKDriveOptions {
+	/** Reject a rename that only changes case, like a clash (HTTP 409). */
+	caseOnlyRenameConflict?: boolean;
+	/** Return uploads without a hash, as if it were not computed yet. */
+	uploadWithoutHash?: boolean;
+}
+
+const json = (status: number, body: unknown): HttpResponse => ({
+	status,
+	headers: { "content-type": "application/json" },
+	text: JSON.stringify(body),
+});
+const ok = (data: unknown, extra = {}) =>
+	json(200, { result: "success", data, ...extra });
+const error = (status: number, code: string) =>
+	json(status, { result: "error", error: { code } });
+
+function fnv1a(data: Uint8Array): string {
+	let hash = 0x811c9dc5;
+	for (const byte of data) {
+		hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
+	}
+	return hash.toString(16).padStart(8, "0");
+}
+
+/**
+ * In-memory stand-in for the parts of the kDrive REST API the backend uses.
+ * Like kDrive, names are unique case-insensitively within a folder, deleted
+ * items go to the trash and downloads redirect to another host.
+ */
+export class FakeKDrive {
+	readonly requests: HttpRequest[] = [];
+	private readonly nodes = new Map<number, Node>();
+	private nextId = 2;
+
+	constructor(readonly options: FakeKDriveOptions = {}) {
+		this.nodes.set(1, this.node(1, "", "dir", 0));
+	}
+
+	/** Creates folders along a drive-relative path and returns the last id. */
+	mkdirs(path: string): number {
+		let id = 1;
+		for (const name of path.split("/").filter(Boolean)) {
+			id =
+				this.child(id, name)?.id ??
+				this.add(this.node(this.nextId++, name, "dir", id)).id;
+		}
+		return id;
+	}
+
+	request = async (req: HttpRequest): Promise<HttpResponse> => {
+		this.requests.push(req);
+		const url = new URL(req.url);
+		if (url.origin === DOWNLOAD_HOST) {
+			return this.serveDownload(req, url);
+		}
+		if (req.headers.Authorization !== `Bearer ${FAKE_TOKEN}`) {
+			return error(401, "not_authorized");
+		}
+		const route = `${req.method} ${url.pathname.replace(`/drive/${FAKE_DRIVE_ID}`, "/drive/D")}`;
+		const id = (pattern: RegExp): number | undefined => {
+			const m = route.match(pattern);
+			return m ? Number(m[1]) : undefined;
+		};
+		let m: number | undefined;
+		if (route === "GET /2/drive/D") {
+			return ok({ id: Number(FAKE_DRIVE_ID) });
+		}
+		m = id(/^GET \/3\/drive\/D\/files\/(\d+)\/files$/);
+		if (m !== undefined) {
+			return this.list(m, url);
+		}
+		m = id(/^GET \/3\/drive\/D\/files\/(\d+)$/);
+		if (m !== undefined) {
+			const node = this.live(m);
+			return node ? ok(this.toFile(node)) : error(404, "object_not_found");
+		}
+		m = id(/^POST \/3\/drive\/D\/files\/(\d+)\/directory$/);
+		if (m !== undefined) {
+			return this.createDirectory(m, this.body(req).name);
+		}
+		if (route === "POST /3/drive/D/upload") {
+			return this.upload(req, url);
+		}
+		m = id(/^GET \/2\/drive\/D\/files\/(\d+)\/download$/);
+		if (m !== undefined) {
+			const node = this.live(m);
+			return node?.type === "file"
+				? {
+						status: 302,
+						headers: { Location: `${DOWNLOAD_HOST}/${node.id}?sig=x` },
+						text: "",
+					}
+				: error(404, "object_not_found");
+		}
+		m = id(/^POST \/2\/drive\/D\/files\/(\d+)\/rename$/);
+		if (m !== undefined) {
+			const node = this.live(m);
+			return node
+				? this.moveNode(node, node.parent, this.body(req).name, true)
+				: error(404, "object_not_found");
+		}
+		m = id(/^POST \/3\/drive\/D\/files\/(\d+)\/move\/(\d+)$/);
+		if (m !== undefined) {
+			const node = this.live(m);
+			const { name } = this.body(req);
+			return node
+				? this.moveNode(
+						node,
+						Number(route.slice(route.lastIndexOf("/") + 1)),
+						name ?? node.name,
+						false,
+					)
+				: error(404, "object_not_found");
+		}
+		m = id(/^DELETE \/2\/drive\/D\/files\/(\d+)$/);
+		if (m !== undefined) {
+			const node = this.live(m);
+			if (!node) {
+				return error(404, "object_not_found");
+			}
+			node.trashed = true;
+			return ok({ cancel_id: "c", valid_until: 0 });
+		}
+		return error(404, "route_not_found");
+	};
+
+	private serveDownload(req: HttpRequest, url: URL): HttpResponse {
+		if (req.headers.Authorization !== undefined) {
+			return error(400, "unexpected_authorization");
+		}
+		const node = this.live(Number(url.pathname.slice(1)));
+		if (!node) {
+			return error(404, "object_not_found");
+		}
+		return {
+			status: 200,
+			headers: {},
+			text: "",
+			arrayBuffer: node.content.slice().buffer as ArrayBuffer,
+		};
+	}
+
+	private list(id: number, url: URL): HttpResponse {
+		const dir = this.live(id);
+		if (dir?.type !== "dir") {
+			return error(404, "object_not_found");
+		}
+		let items: Node[];
+		if (url.searchParams.get("depth") === "unlimited") {
+			if (id === 1) {
+				return error(400, "validation_failed");
+			}
+			const walk = (parent: number): Node[] =>
+				this.children(parent).flatMap((n) =>
+					n.type === "dir" ? [n, ...walk(n.id)] : [n],
+				);
+			items = walk(id);
+		} else {
+			items = this.children(id);
+		}
+		// Three items per page to exercise pagination.
+		const start = Number(url.searchParams.get("cursor") ?? 0);
+		const more = start + 3 < items.length;
+		return ok(
+			items.slice(start, start + 3).map((n) => this.toFile(n)),
+			{ has_more: more, cursor: more ? String(start + 3) : null },
+		);
+	}
+
+	private createDirectory(parentId: number, name: string): HttpResponse {
+		const parent = this.live(parentId);
+		if (parent?.type !== "dir") {
+			return error(404, "object_not_found");
+		}
+		if (this.clash(parentId, name)) {
+			return error(409, "conflict_error");
+		}
+		const node = this.add(this.node(this.nextId++, name, "dir", parentId));
+		return ok(this.toFile(node));
+	}
+
+	private upload(req: HttpRequest, url: URL): HttpResponse {
+		const q = url.searchParams;
+		const content = new Uint8Array(req.body as ArrayBuffer);
+		if (Number(q.get("total_size")) !== content.byteLength) {
+			return error(400, "upload_error");
+		}
+		const parentId = Number(q.get("directory_id"));
+		if (this.live(parentId)?.type !== "dir") {
+			return error(404, "upload_destination_not_found_error");
+		}
+		const name = q.get("file_name") ?? "";
+		const mtime = Number(q.get("last_modified_at") ?? 1_700_000_000);
+		const existing = this.clash(parentId, name);
+		if (existing) {
+			if (q.get("conflict") !== "version" || existing.type !== "file") {
+				return error(409, "file_already_exists_error");
+			}
+			existing.content = content;
+			existing.lastModifiedAt = mtime;
+			return ok(this.toFile(existing, this.options.uploadWithoutHash));
+		}
+		const node = this.add(this.node(this.nextId++, name, "file", parentId));
+		node.content = content;
+		node.lastModifiedAt = mtime;
+		return ok(this.toFile(node, this.options.uploadWithoutHash));
+	}
+
+	private moveNode(
+		node: Node,
+		parentId: number,
+		name: string,
+		rename: boolean,
+	): HttpResponse {
+		const parent = this.live(parentId);
+		if (parent?.type !== "dir") {
+			return error(rename ? 404 : 400, "destination_not_a_directory");
+		}
+		for (let p: Node | undefined = parent; p; p = this.nodes.get(p.parent)) {
+			if (p.id === node.id) {
+				return error(400, "file_not_moved_error");
+			}
+		}
+		const clash = this.clash(parentId, name);
+		const caseOnly = clash?.id === node.id && node.name !== name;
+		if (
+			(clash && clash.id !== node.id) ||
+			(caseOnly && this.options.caseOnlyRenameConflict)
+		) {
+			return error(409, "conflict_error");
+		}
+		node.parent = parentId;
+		node.name = name;
+		return ok({ cancel_id: "c", valid_until: 0 });
+	}
+
+	private node(
+		id: number,
+		name: string,
+		type: "dir" | "file",
+		parent: number,
+	): Node {
+		return {
+			id,
+			name,
+			type,
+			parent,
+			trashed: false,
+			content: new Uint8Array(),
+			lastModifiedAt: 1_700_000_000,
+		};
+	}
+
+	private add(node: Node): Node {
+		this.nodes.set(node.id, node);
+		return node;
+	}
+
+	/** The node, unless it or an ancestor is in the trash. */
+	private live(id: number): Node | undefined {
+		const node = this.nodes.get(id);
+		for (let p = node; p; p = this.nodes.get(p.parent)) {
+			if (p.trashed) {
+				return undefined;
+			}
+		}
+		return node;
+	}
+
+	private children(parent: number): Node[] {
+		return [...this.nodes.values()].filter(
+			(n) => n.parent === parent && n.id !== 1 && !n.trashed,
+		);
+	}
+
+	private child(parent: number, name: string): Node | undefined {
+		return this.children(parent).find((n) => n.name === name);
+	}
+
+	private clash(parent: number, name: string): Node | undefined {
+		const lower = name.toLowerCase();
+		return this.children(parent).find((n) => n.name.toLowerCase() === lower);
+	}
+
+	private body(req: HttpRequest): { name: string } {
+		return JSON.parse(String(req.body));
+	}
+
+	private toFile(node: Node, withoutHash = false): KDriveFile {
+		const file: KDriveFile = {
+			id: node.id,
+			name: node.name,
+			type: node.type,
+			status: "ok",
+			last_modified_at: node.lastModifiedAt,
+			parent_id: node.parent,
+		};
+		if (node.type === "file") {
+			file.size = node.content.byteLength;
+			file.hash = withoutHash ? null : `xxh3:${fnv1a(node.content)}`;
+		}
+		return file;
+	}
+}

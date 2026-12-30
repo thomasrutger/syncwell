@@ -3,7 +3,10 @@ import {
 	baseName,
 	ConflictError,
 	type Entry,
+	type Expected,
+	InvalidPathError,
 	joinPath,
+	matchesExpected,
 	NetworkError,
 	NotFoundError,
 	OtherBackendError,
@@ -56,9 +59,24 @@ function requireSettled(path: string, file: KDriveFile): void {
 	}
 }
 
+/** A path looked up with a fresh listing of its parent folder. */
+interface Located {
+	/** Id of the parent folder. */
+	parentId: number;
+	/** Non-trashed children of the parent folder. */
+	siblings: KDriveFile[];
+	/** The item at the path, or `null` if there is none. */
+	file: KDriveFile | null;
+}
+
 /**
  * {@link Backend} for Infomaniak kDrive, rooted at the configured remote
  * folder. kDrive stores modification times in whole seconds.
+ *
+ * Writes use the single-request upload endpoint, so files are limited to
+ * `KDRIVE_MAX_UPLOAD_BYTES` (1 GB). Preconditions are checked with a
+ * fresh listing right before each mutation; create-only writes additionally
+ * use the API's `conflict=error`, so they never overwrite.
  */
 export class KDriveBackend implements Backend {
 	readonly mtimePrecisionMs = 1000;
@@ -66,13 +84,11 @@ export class KDriveBackend implements Backend {
 	constructor(readonly connection: KDriveConnection) {}
 
 	async list(folder: string): Promise<Entry[]> {
-		const children = await this.freshChildren(
-			this.connection.drivePath(folder),
-		);
-		if (children === null) {
+		const listed = await this.freshChildren(this.connection.drivePath(folder));
+		if (listed === null) {
 			throw new NotFoundError(`Folder "${folder}" does not exist on kDrive.`);
 		}
-		return this.toEntries(folder, children).map(([entry]) => entry);
+		return this.toEntries(folder, listed.children).map(([entry]) => entry);
 	}
 
 	async listAll(): Promise<Entry[]> {
@@ -195,29 +211,19 @@ export class KDriveBackend implements Backend {
 	}
 
 	async stat(path: string): Promise<Entry | null> {
-		const drivePath = this.connection.drivePath(path);
 		try {
-			if (drivePath === "") {
+			if (this.connection.drivePath(path) === "") {
 				return toEntry(
 					path,
 					await this.connection.client.getFile(KDRIVE_ROOT_ID),
 				);
 			}
-			const siblings = await this.freshChildren(parentPath(drivePath));
-			if (siblings === null) {
+			const file = (await this.locate(path))?.file;
+			if (!file) {
 				return null;
 			}
-			const name = baseName(drivePath);
-			const matches = siblings.filter((f) => f.name.normalize("NFC") === name);
-			if (matches.length > 1) {
-				throw ambiguous(path);
-			}
-			const match = matches[0];
-			if (!match) {
-				return null;
-			}
-			requireSettled(path, match);
-			return toEntry(path, match);
+			requireSettled(path, file);
+			return toEntry(path, file);
 		} catch (error) {
 			if (error instanceof NotFoundError) {
 				return null;
@@ -226,32 +232,164 @@ export class KDriveBackend implements Backend {
 		}
 	}
 
-	read(_path: string): Promise<ArrayBuffer> {
-		return notImplemented("read");
+	async read(path: string): Promise<ArrayBuffer> {
+		const drivePath = this.connection.drivePath(path);
+		const { resolver, client } = this.connection;
+		for (let attempt = 0; ; attempt++) {
+			const file = await resolver.resolve(drivePath);
+			if (file?.kind !== "file") {
+				throw new NotFoundError(`File "${path}" does not exist on kDrive.`);
+			}
+			try {
+				return await client.download(file.id);
+			} catch (error) {
+				if (!(error instanceof NotFoundError) || attempt > 0) {
+					throw error;
+				}
+				// The cached id is stale: re-resolve from a fresh listing.
+				resolver.invalidate(parentPath(drivePath));
+			}
+		}
 	}
 
-	write(
-		_path: string,
-		_data: ArrayBuffer,
-		_options: WriteOptions,
+	async write(
+		path: string,
+		data: ArrayBuffer,
+		options: WriteOptions,
 	): Promise<Entry> {
-		return notImplemented("write");
+		requireNotRoot(path, "write");
+		const located = await this.locate(path);
+		if (located === null) {
+			throw new NotFoundError(
+				`The parent folder of "${path}" does not exist on kDrive.`,
+			);
+		}
+		const { file } = located;
+		if (file) {
+			requireSettled(path, file);
+			if (file.type === "dir") {
+				throw new ConflictError(`"${path}" is a folder on kDrive.`);
+			}
+		}
+		checkExpected(path, file, options.expected);
+		const drivePath = this.connection.drivePath(path);
+		const name = baseName(drivePath);
+		checkCaseClash(path, located.siblings, name);
+		const { client, resolver } = this.connection;
+		let uploaded = await client.upload(
+			{
+				directoryId: located.parentId,
+				fileName: name,
+				conflict: options.expected === null ? "error" : "version",
+				lastModifiedAt: Math.floor(options.mtime / 1000),
+			},
+			data,
+		);
+		if (!uploaded.hash) {
+			uploaded = await client.getFile(uploaded.id);
+		}
+		resolver.remember(drivePath, { id: uploaded.id, kind: "file" });
+		return toEntry(path, uploaded);
 	}
 
-	mkdir(_path: string): Promise<Entry> {
-		return notImplemented("mkdir");
+	async mkdir(path: string): Promise<Entry> {
+		const drivePath = this.connection.drivePath(path);
+		const { client, resolver } = this.connection;
+		for (let attempt = 0; ; attempt++) {
+			try {
+				if (drivePath !== "") {
+					// Refreshes the cache, so a stale entry is not trusted.
+					const located = await this.locate(path);
+					if (located?.file) {
+						if (located.file.type !== "dir") {
+							throw new ConflictError(`"${path}" is a file on kDrive.`);
+						}
+						return toEntry(path, located.file);
+					}
+					if (located) {
+						checkCaseClash(path, located.siblings, baseName(drivePath));
+					}
+				}
+				const folder = await resolver.ensureFolder(drivePath);
+				return toEntry(path, await client.getFile(folder.id));
+			} catch (error) {
+				if (!(error instanceof NotFoundError) || attempt > 0) {
+					throw error;
+				}
+				// A cached parent was deleted remotely: start from scratch.
+				resolver.clear();
+			}
+		}
 	}
 
-	rename(
-		_from: string,
-		_to: string,
-		_options?: PreconditionOptions,
+	async rename(
+		from: string,
+		to: string,
+		options: PreconditionOptions = {},
 	): Promise<Entry> {
-		return notImplemented("rename");
+		requireNotRoot(from, "rename");
+		requireNotRoot(to, "rename");
+		const source = await this.locate(from);
+		const file = source?.file;
+		if (!file) {
+			throw new NotFoundError(`"${from}" does not exist on kDrive.`);
+		}
+		requireSettled(from, file);
+		checkExpected(from, file, options.expected);
+		if (from === to) {
+			return toEntry(to, file);
+		}
+		if (to.startsWith(`${from}/`)) {
+			throw new InvalidPathError(`Cannot move "${from}" into itself.`);
+		}
+		const target = await this.locate(to);
+		if (target === null) {
+			throw new NotFoundError(
+				`The target folder of "${to}" does not exist on kDrive.`,
+			);
+		}
+		if (target.file) {
+			throw new ConflictError(`"${to}" already exists on kDrive.`);
+		}
+		const toDrive = this.connection.drivePath(to);
+		const name = baseName(toDrive);
+		checkCaseClash(to, target.siblings, name, file.id);
+		const { client, resolver } = this.connection;
+		if (target.parentId === source?.parentId) {
+			await this.renameInPlace(file, name);
+		} else {
+			await client.move(file.id, target.parentId, name);
+		}
+		resolver.invalidate(this.connection.drivePath(from));
+		resolver.remember(toDrive, {
+			id: file.id,
+			kind: file.type === "dir" ? "folder" : "file",
+		});
+		return toEntry(to, await client.getFile(file.id));
 	}
 
-	delete(_path: string, _options?: PreconditionOptions): Promise<void> {
-		return notImplemented("delete");
+	async delete(path: string, options: PreconditionOptions = {}): Promise<void> {
+		requireNotRoot(path, "delete");
+		const file = (await this.locate(path))?.file;
+		if (!file) {
+			return;
+		}
+		checkExpected(path, file, options.expected);
+		try {
+			await this.connection.client.trash(file.id);
+		} catch (error) {
+			if (error instanceof ConflictError) {
+				// kDrive refuses to trash an item that is still uploading.
+				throw new KDriveBusyError(
+					`"${path}" on kDrive is busy; try again later.`,
+					{ cause: error },
+				);
+			}
+			if (!(error instanceof NotFoundError)) {
+				throw error;
+			}
+		}
+		this.connection.resolver.invalidate(this.connection.drivePath(path));
 	}
 
 	checkConnection(): Promise<void> {
@@ -259,11 +397,57 @@ export class KDriveBackend implements Backend {
 	}
 
 	/**
+	 * Renames in place. kDrive may refuse a rename that only changes case as
+	 * a clash with the item itself; then it renames via a temporary name.
+	 */
+	private async renameInPlace(file: KDriveFile, name: string): Promise<void> {
+		const { client } = this.connection;
+		try {
+			await client.rename(file.id, name);
+		} catch (error) {
+			const caseOnly =
+				file.name.normalize("NFC").toLowerCase() === name.toLowerCase();
+			if (!(error instanceof ConflictError) || !caseOnly) {
+				throw error;
+			}
+			await client.rename(file.id, `${name}.syncwell-${Date.now()}.tmp`);
+			await client.rename(file.id, name);
+		}
+	}
+
+	/**
+	 * Looks up a vault path (not the root) with a fresh listing of its
+	 * parent. Returns `null` if the parent folder does not exist.
+	 * @throws ConflictError if several names match after NFC normalisation.
+	 */
+	private async locate(path: string): Promise<Located | null> {
+		const drivePath = this.connection.drivePath(path);
+		const parent = await this.freshChildren(parentPath(drivePath));
+		if (parent === null) {
+			return null;
+		}
+		const name = baseName(drivePath);
+		const matches = parent.children.filter(
+			(f) => f.name.normalize("NFC") === name,
+		);
+		if (matches.length > 1) {
+			throw ambiguous(path);
+		}
+		return {
+			parentId: parent.id,
+			siblings: parent.children,
+			file: matches[0] ?? null,
+		};
+	}
+
+	/**
 	 * Freshly lists the folder at a drive-relative path, refreshing the path
 	 * cache. Returns `null` if no folder exists there. Retries once from a
 	 * re-resolved id when a cached id turns out to be stale.
 	 */
-	private async freshChildren(drivePath: string): Promise<KDriveFile[] | null> {
+	private async freshChildren(
+		drivePath: string,
+	): Promise<{ id: number; children: KDriveFile[] } | null> {
 		const { resolver } = this.connection;
 		for (let attempt = 0; ; attempt++) {
 			const folder = await resolver.resolve(drivePath);
@@ -271,7 +455,10 @@ export class KDriveBackend implements Backend {
 				return null;
 			}
 			try {
-				return await resolver.relist(drivePath, folder.id);
+				return {
+					id: folder.id,
+					children: await resolver.relist(drivePath, folder.id),
+				};
 			} catch (error) {
 				if (!(error instanceof NotFoundError) || attempt > 0) {
 					throw error;
@@ -312,8 +499,47 @@ function ambiguous(path: string): ConflictError {
 	);
 }
 
-function notImplemented(operation: string): Promise<never> {
-	return Promise.reject(
-		new OtherBackendError(`kDrive ${operation} is not implemented yet.`),
-	);
+function requireNotRoot(path: string, operation: string): void {
+	if (path === "") {
+		throw new InvalidPathError(`Cannot ${operation} the root folder.`);
+	}
+}
+
+/** @throws ConflictError unless `file` matches the precondition. */
+function checkExpected(
+	path: string,
+	file: KDriveFile | null,
+	expected: Expected | undefined,
+): void {
+	if (
+		expected !== undefined &&
+		!matchesExpected(file && toEntry(path, file), expected)
+	) {
+		throw new ConflictError(
+			`"${path}" on kDrive changed since it was last seen.`,
+		);
+	}
+}
+
+/**
+ * kDrive treats names that differ only in case as the same name, so
+ * creating `name` would clash with (or overwrite) such a sibling.
+ * @throws ConflictError if a sibling other than `except` clashes.
+ */
+function checkCaseClash(
+	path: string,
+	siblings: KDriveFile[],
+	name: string,
+	except?: number,
+): void {
+	const lower = name.toLowerCase();
+	const clash = siblings.find((f) => {
+		const other = f.name.normalize("NFC");
+		return f.id !== except && other !== name && other.toLowerCase() === lower;
+	});
+	if (clash) {
+		throw new ConflictError(
+			`Cannot create "${path}" on kDrive: "${clash.name}" already exists and differs only in case.`,
+		);
+	}
 }

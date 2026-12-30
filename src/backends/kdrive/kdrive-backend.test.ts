@@ -1,13 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
 	ConflictError,
+	InvalidPathError,
 	listTree,
 	NotFoundError,
 	RateLimitError,
 } from "../backend";
+import { runBackendContractTests } from "../contract.test-helpers";
 import type { HttpRequest, HttpResponse, KDriveFile } from "./client";
-import { KDriveClient } from "./client";
+import { KDRIVE_MAX_UPLOAD_BYTES, KDriveClient } from "./client";
 import { KDriveConnection } from "./connection";
+import {
+	FAKE_DRIVE_ID,
+	FAKE_TOKEN,
+	FakeKDrive,
+	type FakeKDriveOptions,
+} from "./fake-kdrive.test-helpers";
 import { KDriveBackend, KDriveBusyError, toEntry } from "./kdrive-backend";
 
 const json = (status: number, body: unknown, headers = {}): HttpResponse => ({
@@ -385,11 +393,205 @@ describe("KDriveBackend", () => {
 			ConflictError,
 		);
 	});
+});
 
-	it("does not implement writes yet", async () => {
-		await expect(setup().backend.read("Note.md")).rejects.toThrow(
-			/not implemented/,
+const fakeConfig = {
+	driveId: FAKE_DRIVE_ID,
+	token: FAKE_TOKEN,
+	remoteFolder: "/Private/vault",
+};
+
+function fakeBackend(options: FakeKDriveOptions = {}) {
+	const drive = new FakeKDrive(options);
+	drive.mkdirs("Private/vault");
+	const backend = new KDriveBackend(
+		new KDriveConnection(fakeConfig, drive.request),
+	);
+	return { drive, backend };
+}
+
+runBackendContractTests(
+	"KDriveBackend (fake API)",
+	() => fakeBackend().backend,
+);
+runBackendContractTests(
+	"KDriveBackend (fake API, case-only renames conflict)",
+	() => fakeBackend({ caseOnlyRenameConflict: true }).backend,
+);
+
+describe("KDriveBackend mutations", () => {
+	const bytes = (text: string) =>
+		new TextEncoder().encode(text).buffer as ArrayBuffer;
+	const MTIME = 1_700_000_123_456;
+	const lastRequest = (drive: FakeKDrive, pattern: RegExp) => {
+		const found = drive.requests.filter((r) => pattern.test(r.url)).pop();
+		if (!found) {
+			throw new Error(`no request matching ${pattern}`);
+		}
+		return { ...found, url: new URL(found.url) };
+	};
+
+	it("uploads with the mtime in seconds and the right conflict mode", async () => {
+		const { backend, drive } = fakeBackend();
+		await backend.write("a.md", bytes("hi"), { mtime: MTIME, expected: null });
+		let upload = lastRequest(drive, /\/upload\?/);
+		expect(Object.fromEntries(upload.url.searchParams)).toMatchObject({
+			file_name: "a.md",
+			total_size: "2",
+			conflict: "error",
+			last_modified_at: "1700000123",
+		});
+		expect(upload.contentType).toBe("application/octet-stream");
+		await backend.write("a.md", bytes("x"), { mtime: MTIME });
+		upload = lastRequest(drive, /\/upload\?/);
+		expect(upload.url.searchParams.get("conflict")).toBe("version");
+	});
+
+	it("never overwrites in a create-only write that loses a race", async () => {
+		const { backend, drive } = fakeBackend();
+		const vault = drive.mkdirs("Private/vault");
+		// Another client creates the file between the stat and the upload.
+		const request = drive.request;
+		drive.request = async (req) => {
+			if (req.url.includes("/upload?")) {
+				drive.request = request;
+				await new KDriveClient(FAKE_DRIVE_ID, FAKE_TOKEN, request).upload(
+					{
+						directoryId: vault,
+						fileName: "a.md",
+						conflict: "error",
+						lastModifiedAt: 1,
+					},
+					bytes("theirs"),
+				);
+			}
+			return request(req);
+		};
+		const backend2 = new KDriveBackend(
+			new KDriveConnection(fakeConfig, (req) => drive.request(req)),
 		);
+		await expect(
+			backend2.write("a.md", bytes("mine"), { mtime: MTIME, expected: null }),
+		).rejects.toBeInstanceOf(ConflictError);
+		expect(new TextDecoder().decode(await backend.read("a.md"))).toBe("theirs");
+	});
+
+	it("fetches the hash when the upload response lacks it", async () => {
+		const { backend } = fakeBackend({ uploadWithoutHash: true });
+		const entry = await backend.write("a.md", bytes("x"), { mtime: MTIME });
+		expect(entry.revision).toMatch(/^xxh3:/);
+		expect((await backend.stat("a.md"))?.revision).toBe(entry.revision);
+	});
+
+	it("rejects a name that differs only in case from an existing one", async () => {
+		const { backend } = fakeBackend();
+		await backend.write("Note.md", bytes("x"), { mtime: MTIME });
+		await backend.mkdir("Dir");
+		await expect(
+			backend.write("note.md", bytes("y"), { mtime: MTIME }),
+		).rejects.toThrow(/differs only in case/);
+		await expect(backend.mkdir("dir")).rejects.toBeInstanceOf(ConflictError);
+		await expect(backend.rename("Note.md", "dir")).rejects.toBeInstanceOf(
+			ConflictError,
+		);
+		expect(new TextDecoder().decode(await backend.read("Note.md"))).toBe("x");
+	});
+
+	it("rejects files over the single-request upload limit", async () => {
+		const { backend, drive } = fakeBackend();
+		const huge = { byteLength: KDRIVE_MAX_UPLOAD_BYTES + 1 } as ArrayBuffer;
+		await expect(
+			backend.write("big.bin", huge, { mtime: MTIME }),
+		).rejects.toThrow(/larger than 1 GB/);
+		expect(drive.requests.some((r) => r.url.includes("/upload"))).toBe(false);
+	});
+
+	it("follows the download redirect without sending the token", async () => {
+		const { backend, drive } = fakeBackend();
+		await backend.write("a.md", bytes("hello"), { mtime: MTIME });
+		expect(new TextDecoder().decode(await backend.read("a.md"))).toBe("hello");
+		const hops = drive.requests.slice(-2);
+		expect(hops[0]?.url).toMatch(/\/2\/drive\/42\/files\/\d+\/download$/);
+		expect(hops[0]?.headers.Authorization).toBe(`Bearer ${FAKE_TOKEN}`);
+		expect(hops[1]?.url).toMatch(/^https:\/\/download\.example\//);
+		expect(hops[1]?.headers.Authorization).toBeUndefined();
+	});
+
+	it("reads a file whose cached id went stale", async () => {
+		const { backend, drive } = fakeBackend();
+		await backend.write("a.md", bytes("old"), { mtime: MTIME });
+		// Replace the file through another connection to the same drive.
+		const backend2 = new KDriveBackend(
+			new KDriveConnection(fakeConfig, drive.request),
+		);
+		await backend2.delete("a.md");
+		await backend2.write("a.md", bytes("new"), { mtime: MTIME });
+		expect(new TextDecoder().decode(await backend.read("a.md"))).toBe("new");
+	});
+
+	it("moves to another folder and renames in one request", async () => {
+		const { backend, drive } = fakeBackend();
+		await backend.mkdir("dir");
+		await backend.write("a.md", bytes("x"), { mtime: MTIME });
+		const entry = await backend.rename("a.md", "dir/b.md");
+		const move = lastRequest(drive, /\/move\//);
+		expect(JSON.parse(String(move.body))).toEqual({
+			name: "b.md",
+			conflict: "error",
+		});
+		expect(entry).toMatchObject({ path: "dir/b.md", mtime: 1_700_000_123_000 });
+		expect(drive.requests.some((r) => r.url.endsWith("/rename"))).toBe(false);
+	});
+
+	it("keeps the path cache consistent after mutations", async () => {
+		const { backend } = fakeBackend();
+		await backend.mkdir("a/b");
+		await backend.write("a/b/x.md", bytes("x"), { mtime: MTIME });
+		await backend.rename("a", "c");
+		await backend.mkdir("a");
+		await backend.write("a/y.md", bytes("y"), { mtime: MTIME });
+		expect(new TextDecoder().decode(await backend.read("c/b/x.md"))).toBe("x");
+		await expect(backend.read("a/b/x.md")).rejects.toBeInstanceOf(
+			NotFoundError,
+		);
+		await backend.delete("c/b");
+		await expect(backend.read("c/b/x.md")).rejects.toBeInstanceOf(
+			NotFoundError,
+		);
+		expect((await listTree(backend)).map((e) => e.path).sort()).toEqual([
+			"a",
+			"a/y.md",
+			"c",
+		]);
+	});
+
+	it("moves deleted items to the trash and tolerates a racing delete", async () => {
+		const { backend, drive } = fakeBackend();
+		await backend.write("a.md", bytes("x"), { mtime: MTIME });
+		const request = drive.request;
+		drive.request = async (req) =>
+			req.method === "DELETE"
+				? json(404, { result: "error", error: { code: "object_not_found" } })
+				: request(req);
+		const racing = new KDriveBackend(
+			new KDriveConnection(fakeConfig, (req) => drive.request(req)),
+		);
+		await expect(racing.delete("a.md")).resolves.toBeUndefined();
+		drive.request = request;
+		await backend.delete("a.md");
+		expect(lastRequest(drive, /\/files\/\d+$/).method).toBe("DELETE");
+	});
+
+	it("rejects mutating the root folder", async () => {
+		const { backend } = fakeBackend();
+		await expect(
+			backend.write("", bytes("x"), { mtime: MTIME }),
+		).rejects.toBeInstanceOf(InvalidPathError);
+		await expect(backend.delete("")).rejects.toBeInstanceOf(InvalidPathError);
+		await expect(backend.rename("", "x")).rejects.toBeInstanceOf(
+			InvalidPathError,
+		);
+		expect(await backend.mkdir("")).toMatchObject({ path: "", kind: "folder" });
 	});
 });
 

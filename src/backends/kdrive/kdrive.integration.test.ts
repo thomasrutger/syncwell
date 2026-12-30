@@ -14,21 +14,29 @@ const nodeRequest: RequestFn = async (req) => {
 	if (req.contentType) {
 		headers["Content-Type"] = req.contentType;
 	}
+	// Redirects are left to the client, as with requestUrl on some platforms.
 	const response = await fetch(req.url, {
 		method: req.method,
 		headers,
 		body: req.body,
+		redirect: "manual",
 	});
 	const responseHeaders: Record<string, string> = {};
 	response.headers.forEach((value, key) => {
 		responseHeaders[key] = value;
 	});
+	const body = await response.arrayBuffer();
 	return {
 		status: response.status,
 		headers: responseHeaders,
-		text: await response.text(),
+		text: new TextDecoder().decode(body),
+		arrayBuffer: body,
 	};
 };
+
+const bytes = (text: string) =>
+	new TextEncoder().encode(text).buffer as ArrayBuffer;
+const text = (data: ArrayBuffer) => new TextDecoder().decode(data);
 
 describe.skipIf(!token || !driveId || !folder)("kDrive (live)", () => {
 	const config = {
@@ -48,16 +56,76 @@ describe.skipIf(!token || !driveId || !folder)("kDrive (live)", () => {
 		const conn = new KDriveConnection(config, nodeRequest);
 		const backend = new KDriveBackend(conn);
 		await conn.checkConnection({ createFolder: true });
-		// Nested folders check that depth=unlimited really recurses.
-		// TODO(#18, #23): also create and assert a nested file such as a/b/c.md.
-		await conn.resolver.ensureFolder(conn.drivePath("live-nested/a/b"));
+		// A nested file checks that depth=unlimited really recurses.
+		await backend.mkdir("live-nested/a/b");
+		const nested = await backend.write("live-nested/a/b/c.md", bytes("c"), {
+			mtime: Date.now(),
+		});
 		expect(await backend.stat("")).toMatchObject({ path: "", kind: "folder" });
-		const paths = (await backend.listAll()).map((e) => e.path);
-		expect(paths).toContain("live-nested/a/b");
+		const entries = await backend.listAll();
+		expect(entries.map((e) => e.path)).toContain("live-nested/a/b");
+		expect(
+			entries.find((e) => e.path === "live-nested/a/b/c.md"),
+		).toMatchObject({ kind: "file", size: 1, mtime: nested.mtime });
 		expect(await backend.stat("live-nested/a/b")).toMatchObject({
 			kind: "folder",
 		});
 		expect(await backend.stat("syncwell-missing-file.md")).toBeNull();
+		await backend.delete("live-nested");
+	});
+
+	it("writes, reads, renames and deletes", { timeout: 60_000 }, async () => {
+		const conn = new KDriveConnection(config, nodeRequest);
+		const backend = new KDriveBackend(conn);
+		await conn.checkConnection({ createFolder: true });
+		const dir = `live-roundtrip-${Date.now()}`;
+		const mtime = Date.UTC(2024, 0, 2, 3, 4, 5, 678);
+		try {
+			await backend.mkdir(`${dir}/sub`);
+			expect(await backend.mkdir(`${dir}/sub`)).toMatchObject({
+				kind: "folder",
+			});
+			const created = await backend.write(`${dir}/a.md`, bytes("one"), {
+				mtime,
+				expected: null,
+			});
+			expect(created).toMatchObject({ size: 3, mtime: mtime - 678 });
+			await expect(
+				backend.write(`${dir}/a.md`, bytes("x"), { mtime, expected: null }),
+			).rejects.toMatchObject({ code: "conflict" });
+			expect(text(await backend.read(`${dir}/a.md`))).toBe("one");
+
+			const updated = await backend.write(`${dir}/a.md`, bytes("three"), {
+				mtime: mtime + 5000,
+				expected: created,
+			});
+			expect(updated.size).toBe(5);
+			expect(await backend.stat(`${dir}/a.md`)).toMatchObject({
+				size: 5,
+				mtime: updated.mtime,
+			});
+			expect(text(await backend.read(`${dir}/a.md`))).toBe("three");
+
+			await backend.rename(`${dir}/a.md`, `${dir}/sub/b.md`, {
+				expected: updated,
+			});
+			await backend.rename(`${dir}/sub/b.md`, `${dir}/sub/B.md`);
+			expect(await backend.stat(`${dir}/a.md`)).toBeNull();
+			expect(text(await backend.read(`${dir}/sub/B.md`))).toBe("three");
+			await backend.rename(`${dir}/sub`, `${dir}/moved`);
+			expect((await backend.list(`${dir}/moved`)).map((e) => e.path)).toEqual([
+				`${dir}/moved/B.md`,
+			]);
+
+			await backend.delete(`${dir}/moved/B.md`);
+			expect(await backend.stat(`${dir}/moved/B.md`)).toBeNull();
+			await expect(
+				backend.delete(`${dir}/moved/B.md`),
+			).resolves.toBeUndefined();
+		} finally {
+			await backend.delete(dir);
+		}
+		expect(await backend.stat(dir)).toBeNull();
 	});
 
 	it("rejects an invalid token", async () => {
