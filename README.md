@@ -61,6 +61,12 @@ Then restart Obsidian and enable Syncwell under Settings → Community plugins.
 3. In Obsidian, open Settings → Syncwell, choose **kDrive**, and enter the kDrive ID, the API token and the remote folder to sync with (e.g. `/Private/notes`).
 4. Run a **dry run** first and check the planned changes before your first real sync.
 
+Limitations:
+
+- Files larger than 1 GB cannot be uploaded to kDrive yet (chunked uploads are not implemented). Uploads and downloads hold the whole file in memory, which can fail on mobile devices well below that limit.
+- kDrive treats names that differ only in case as the same, so Syncwell refuses to create such a name next to an existing one.
+- When kDrive provides an ETag for the file, overwrites are guarded server-side (`If-Match`), so a remote edit made during a sync is not overwritten; otherwise they are only checked right before the upload. If the file is renamed, moved or deleted remotely during the upload, the write fails as a conflict and the next sync re-plans it. Renames and deletes are only checked right before they are sent; a remote edit in that short window is moved or deleted with the file. Remote deletes go to the kDrive trash and overwrites keep a version, so both can be recovered.
+
 ## How it works
 
 Syncwell keeps a small local record of the state of every file after each successful sync. On the next sync it compares three things per file (the local file, the remote file, and the last synced state) to decide whether a file was created, changed or deleted, and on which side:

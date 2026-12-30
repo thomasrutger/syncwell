@@ -104,6 +104,12 @@ export class PathResolver {
 		return this.asFolder(path, resolved);
 	}
 
+	/** Caches `file` at `path` (after a create or move). */
+	remember(path: string, file: ResolvedFile): void {
+		this.invalidate(path);
+		this.cache.set(path, file);
+	}
+
 	/** Forgets `path` and everything below it (after a move or delete). */
 	invalidate(path: string): void {
 		if (path === "") {

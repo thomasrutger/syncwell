@@ -7,6 +7,7 @@ import {
 	OtherBackendError,
 	RateLimitError,
 } from "../backend";
+import { KDriveBusyError } from "./errors";
 
 export const KDRIVE_API_BASE = "https://api.infomaniak.com";
 
@@ -24,11 +25,14 @@ export interface HttpResponse {
 	status: number;
 	headers: Record<string, string>;
 	text: string;
+	/** Raw body; required for downloads. */
+	arrayBuffer?: ArrayBuffer;
 }
 
 /**
  * Performs one HTTP request. Rejects only when no response was received
- * (offline, DNS, TLS, timeout).
+ * (offline, DNS, TLS, timeout). May follow redirects itself; if it does not,
+ * a 3xx response with a `Location` header must resolve as is.
  */
 export type RequestFn = (request: HttpRequest) => Promise<HttpResponse>;
 
@@ -55,15 +59,77 @@ export interface KDriveFile {
 	parent_id?: number;
 	/** Content hash (e.g. `xxh3:...`), requested with `with=hash`; null while not computed. */
 	hash?: string | null;
+	/**
+	 * Entity tag of the current content, requested with `with=etag`. Only
+	 * used as an upload precondition (`If-Match`), never as a revision.
+	 */
+	etag?: string | null;
 }
 
 /** Extra fields requested for every file or directory. */
-const FILE_FIELDS = "hash";
+const FILE_FIELDS = "hash,etag";
 
 export type Query = Record<string, string | number | undefined>;
 
 /** Page size for paginated listings (the API maximum). */
 const PAGE_LIMIT = 1000;
+
+/**
+ * Largest file the single-request upload endpoint accepts (1 GB). Larger
+ * files would need an upload session with chunks, which is not implemented.
+ */
+export const KDRIVE_MAX_UPLOAD_BYTES = 1_000_000_000;
+
+/** Redirects followed by {@link KDriveClient.download}. */
+const MAX_REDIRECTS = 5;
+
+/** What the upload endpoint does when the name already exists. */
+export type UploadConflict = "error" | "version";
+
+/** Upload by name into a directory. */
+export interface UploadByName {
+	directoryId: number;
+	fileName: string;
+	/** `error` never overwrites; `version` replaces the existing content. */
+	conflict: UploadConflict;
+	/** Modification time to record, in seconds since the Unix epoch. */
+	lastModifiedAt: number;
+}
+
+/** Replace the content of an existing file, identified by id. */
+export interface UploadById {
+	fileId: number;
+	/**
+	 * ETag the file must still have; otherwise kDrive rejects the upload
+	 * with HTTP 412 ({@link ConflictError}).
+	 */
+	ifMatch?: string;
+	/** Modification time to record, in seconds since the Unix epoch. */
+	lastModifiedAt: number;
+}
+
+export type UploadParams = UploadByName | UploadById;
+
+/** Whether `etag` is a value kDrive accepts in `If-Match`. */
+export function isValidEtag(etag: string | null | undefined): etag is string {
+	return typeof etag === "string" && /^[a-fA-F0-9]{16,32}$/.test(etag);
+}
+
+/** kDrive error codes for items that are temporarily locked or busy. */
+const BUSY_CODES = new Set([
+	"lock_error",
+	"still_uploading_error",
+	"upload_not_terminated_error",
+	"upload_by_another_user_not_terminated_error",
+]);
+
+interface SendOptions {
+	query?: Query;
+	json?: unknown;
+	body?: ArrayBuffer;
+	contentType?: string;
+	headers?: Record<string, string>;
+}
 
 export interface KDriveClientOptions {
 	baseUrl?: string;
@@ -107,7 +173,7 @@ export class KDriveClient {
 	async call<T>(
 		method: string,
 		path: string,
-		options: { query?: Query; json?: unknown } = {},
+		options: SendOptions = {},
 	): Promise<T> {
 		return (await this.send<T>(method, path, options)).data as T;
 	}
@@ -171,17 +237,133 @@ export class KDriveClient {
 	}
 
 	/**
+	 * Uploads a file in a single request (at most
+	 * {@link KDRIVE_MAX_UPLOAD_BYTES}) and returns it.
+	 * @throws ConflictError if the name exists and `conflict` is `error`, or
+	 *   the file no longer matches `ifMatch`.
+	 */
+	upload(params: UploadParams, data: ArrayBuffer): Promise<KDriveFile> {
+		if (data.byteLength > KDRIVE_MAX_UPLOAD_BYTES) {
+			return Promise.reject(
+				new OtherBackendError(
+					"Files larger than 1 GB cannot be uploaded to kDrive yet.",
+				),
+			);
+		}
+		const target: Query =
+			"fileId" in params
+				? { file_id: params.fileId }
+				: {
+						directory_id: params.directoryId,
+						file_name: params.fileName,
+						conflict: params.conflict,
+					};
+		const headers: Record<string, string> = {};
+		if ("fileId" in params && params.ifMatch !== undefined) {
+			headers["If-Match"] = params.ifMatch;
+		}
+		return this.call<KDriveFile>("POST", `/3/drive/${this.driveId}/upload`, {
+			query: {
+				...target,
+				total_size: data.byteLength,
+				last_modified_at: params.lastModifiedAt,
+				with: FILE_FIELDS,
+			},
+			body: data,
+			contentType: "application/octet-stream",
+			headers,
+		});
+	}
+
+	/**
+	 * Downloads a file's content. kDrive answers with a redirect to its own
+	 * download host. Obsidian's `requestUrl` follows it itself (whether the
+	 * platform forwards the token there is up to Electron/Capacitor; the
+	 * target is Infomaniak either way). Transports that surface the 3xx are
+	 * followed here, without the token. The whole file is held in memory.
+	 */
+	async download(fileId: number): Promise<ArrayBuffer> {
+		const path = `/2/drive/${this.driveId}/files/${fileId}/download`;
+		let url = this.baseUrl + path;
+		for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+			const response = await this.exchange("GET", url, path, {});
+			const location = header(response.headers, "location");
+			if (response.status >= 300 && response.status < 400 && location) {
+				url = new URL(location, url).toString();
+				continue;
+			}
+			if (response.arrayBuffer === undefined) {
+				throw new OtherBackendError(
+					`kDrive returned no binary content (GET ${path}).`,
+				);
+			}
+			return response.arrayBuffer;
+		}
+		throw new OtherBackendError(
+			`Too many redirects from kDrive (GET ${path}).`,
+		);
+	}
+
+	/** Renames a file or directory in place. */
+	async rename(fileId: number, name: string): Promise<void> {
+		await this.call("POST", `/2/drive/${this.driveId}/files/${fileId}/rename`, {
+			json: { name },
+		});
+	}
+
+	/**
+	 * Moves a file or directory into `directoryId` under `name`.
+	 * @throws ConflictError if the name already exists there.
+	 */
+	async move(fileId: number, directoryId: number, name: string): Promise<void> {
+		await this.call(
+			"POST",
+			`/3/drive/${this.driveId}/files/${fileId}/move/${directoryId}`,
+			{ json: { name, conflict: "error" } },
+		);
+	}
+
+	/** Moves a file or directory to the kDrive trash. */
+	async trash(fileId: number): Promise<void> {
+		await this.call("DELETE", `/2/drive/${this.driveId}/files/${fileId}`);
+	}
+
+	/**
 	 * Sends a request, retrying after HTTP 429 with the server's
 	 * `Retry-After` delay or exponential backoff (1 s, 2 s, 4 s, ...).
 	 */
 	private async send<T>(
 		method: string,
 		path: string,
-		options: { query?: Query; json?: unknown },
+		options: SendOptions,
 	): Promise<Envelope<T>> {
+		const url = this.baseUrl + path + queryString(options.query);
+		const response = await this.exchange(method, url, path, options);
+		const envelope = parseEnvelope<T>(response.text);
+		if (envelope?.result === "error") {
+			throw toBackendError(method, path, response, envelope);
+		}
+		if (envelope === undefined) {
+			throw new OtherBackendError(
+				`Unexpected non-JSON response from kDrive (${method} ${path}).`,
+			);
+		}
+		return envelope;
+	}
+
+	/**
+	 * Sends one request to `url`, retrying after HTTP 429, and resolves with
+	 * any 2xx or redirect response. `path` labels errors.
+	 */
+	private async exchange(
+		method: string,
+		url: string,
+		path: string,
+		options: SendOptions,
+	): Promise<HttpResponse> {
 		for (let attempt = 0; ; attempt++) {
 			try {
-				return await this.sendOnce<T>(method, path, options);
+				return await this.exchangeOnce(method, url, path, options);
 			} catch (error) {
 				if (!(error instanceof RateLimitError) || attempt >= this.maxRetries) {
 					throw error;
@@ -195,20 +377,26 @@ export class KDriveClient {
 		}
 	}
 
-	private async sendOnce<T>(
+	private async exchangeOnce(
 		method: string,
+		url: string,
 		path: string,
-		options: { query?: Query; json?: unknown },
-	): Promise<Envelope<T>> {
-		const url = this.baseUrl + path + queryString(options.query);
-		const request: HttpRequest = {
-			url,
-			method,
-			headers: { Authorization: `Bearer ${this.token}` },
-		};
+		options: SendOptions,
+	): Promise<HttpResponse> {
+		const headers: Record<string, string> = { ...options.headers };
+		// Obsidian's requestUrl follows redirects itself, so this guard only
+		// applies to transports that surface the 3xx (e.g. tests); with
+		// requestUrl the redirect target is Infomaniak's own download host.
+		if (new URL(url).origin === new URL(this.baseUrl).origin) {
+			headers.Authorization = `Bearer ${this.token}`;
+		}
+		const request: HttpRequest = { url, method, headers };
 		if (options.json !== undefined) {
 			request.contentType = "application/json";
 			request.body = JSON.stringify(options.json);
+		} else if (options.body !== undefined) {
+			request.contentType = options.contentType;
+			request.body = options.body;
 		}
 		let response: HttpResponse;
 		try {
@@ -219,20 +407,19 @@ export class KDriveClient {
 				{ cause },
 			);
 		}
-		const envelope = parseEnvelope<T>(response.text);
-		if (
-			response.status < 200 ||
-			response.status >= 300 ||
-			envelope?.result === "error"
-		) {
-			throw toBackendError(method, path, response, envelope);
-		}
-		if (envelope === undefined) {
-			throw new OtherBackendError(
-				`Unexpected non-JSON response from kDrive (${method} ${path}).`,
+		const redirect =
+			response.status >= 300 &&
+			response.status < 400 &&
+			header(response.headers, "location") !== undefined;
+		if ((response.status < 200 || response.status >= 300) && !redirect) {
+			throw toBackendError(
+				method,
+				path,
+				response,
+				parseEnvelope(response.text),
 			);
 		}
-		return envelope;
+		return response;
 	}
 }
 
@@ -295,6 +482,11 @@ function toBackendError(
 	const description = envelope?.error?.description;
 	const detail = [code, description].filter(Boolean).join(": ");
 	const suffix = `(HTTP ${status} on ${method} ${path}${detail ? `; ${detail}` : ""})`;
+	if (code !== undefined && BUSY_CODES.has(code)) {
+		return new KDriveBusyError(
+			`The item on kDrive is locked or still uploading; try again later ${suffix}`,
+		);
+	}
 	if (status === 401) {
 		return new AuthError(
 			`kDrive rejected the API token: it is invalid or has expired. Create a new token with the kDrive scope in the Infomaniak Manager. ${suffix}`,
@@ -308,7 +500,7 @@ function toBackendError(
 	if (status === 404) {
 		return new NotFoundError(`Not found on kDrive ${suffix}`);
 	}
-	if (status === 409) {
+	if (status === 409 || status === 412) {
 		return new ConflictError(`Conflict on kDrive ${suffix}`);
 	}
 	if (status === 429) {

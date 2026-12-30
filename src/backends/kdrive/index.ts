@@ -10,6 +10,7 @@ export type {
 	KDriveClientOptions,
 	RequestFn,
 } from "./client";
+export { KDRIVE_MAX_UPLOAD_BYTES } from "./client";
 export type { KDriveConfig } from "./config";
 export { type CheckConnectionOptions, KDriveConnection } from "./connection";
 export { KDriveBackend, KDriveBusyError } from "./kdrive-backend";

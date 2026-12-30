@@ -9,9 +9,15 @@ export const obsidianRequest: RequestFn = async (
 	request: HttpRequest,
 ): Promise<HttpResponse> => {
 	const response = await requestUrl({ ...request, throw: false });
+	// Getters, so a binary download is not decoded as text and vice versa.
 	return {
 		status: response.status,
 		headers: response.headers,
-		text: response.text,
+		get text() {
+			return response.text;
+		},
+		get arrayBuffer() {
+			return response.arrayBuffer;
+		},
 	};
 };
