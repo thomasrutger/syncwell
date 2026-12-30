@@ -12,7 +12,7 @@ import {
 } from "../backend";
 import type { KDriveFile } from "./client";
 import type { KDriveConnection } from "./connection";
-import { KDRIVE_ROOT_ID } from "./resolver";
+import { KDRIVE_ROOT_ID, type ResolvedFile } from "./resolver";
 
 /** Maps a kDrive file or directory to a backend entry at `path`. */
 export function toEntry(path: string, file: KDriveFile): Entry {
@@ -24,17 +24,20 @@ export function toEntry(path: string, file: KDriveFile): Entry {
 		mtime: (file.last_modified_at ?? 0) * 1000,
 		id: String(file.id),
 	};
-	if (!isFolder) {
-		// The content hash changes exactly when the content does; prefer it.
-		const revision = file.hash || file.etag;
-		if (revision) {
-			entry.revision = revision;
-		}
-		if (file.hash) {
-			entry.hash = file.hash;
-		}
+	// Only the content hash is used as revision, so it never switches source;
+	// without one the engine falls back to size and mtime.
+	if (!isFolder && file.hash) {
+		entry.revision = file.hash;
+		entry.hash = file.hash;
 	}
 	return entry;
+}
+
+/** Whether a listed item is complete and should be synced. */
+function isSettled(file: KDriveFile): boolean {
+	return (
+		file.status == null || file.status === "ok" || file.status === "locked"
+	);
 }
 
 /**
@@ -53,33 +56,126 @@ export class KDriveBackend implements Backend {
 		if (children === null) {
 			throw new NotFoundError(`Folder "${folder}" does not exist on kDrive.`);
 		}
-		return this.toEntries(folder, children);
+		return this.toEntries(folder, children).map(([entry]) => entry);
 	}
 
 	async listAll(): Promise<Entry[]> {
-		const rootChildren = await this.freshChildren(
-			this.connection.drivePath(""),
-		);
-		if (rootChildren === null) {
-			throw new NotFoundError(
-				`The remote folder "/${this.connection.config.remoteFolder}" does not exist on kDrive.`,
-			);
+		const rootPath = this.connection.drivePath("");
+		const { resolver } = this.connection;
+		for (let attempt = 0; ; attempt++) {
+			const root = await resolver.resolve(rootPath);
+			if (root?.kind !== "folder") {
+				throw new NotFoundError(
+					`The remote folder "/${this.connection.config.remoteFolder}" does not exist on kDrive.`,
+				);
+			}
+			try {
+				if (root.id !== KDRIVE_ROOT_ID) {
+					try {
+						return await this.listDescendants(rootPath, root.id);
+					} catch (error) {
+						// The server rejected depth=unlimited; walk folder by folder.
+						if (!(error instanceof OtherBackendError)) {
+							throw error;
+						}
+					}
+				}
+				return await this.walk(rootPath, root.id);
+			} catch (error) {
+				if (!(error instanceof NotFoundError) || attempt > 0) {
+					throw error;
+				}
+				resolver.invalidate(rootPath);
+			}
 		}
+	}
+
+	/** Lists the subtree in one paginated request and refreshes the cache. */
+	private async listDescendants(
+		rootPath: string,
+		rootId: number,
+	): Promise<Entry[]> {
+		const files = (await this.connection.client.listDescendants(rootId)).filter(
+			(f) => f.status !== "trashed" && f.status !== "trash_inherited",
+		);
+		const byId = new Map(files.map((f) => [f.id, f]));
+		const paths = new Map<number, string | null>([[rootId, ""]]);
+		const pathOf = (file: KDriveFile): string | null => {
+			const known = paths.get(file.id);
+			if (known !== undefined) {
+				return known;
+			}
+			paths.set(file.id, null); // guards against parent cycles
+			const parent =
+				file.parent_id === undefined ? undefined : byId.get(file.parent_id);
+			const parentVaultPath =
+				file.parent_id === rootId ? "" : parent ? pathOf(parent) : null;
+			const path =
+				parentVaultPath === null ? null : joinPath(parentVaultPath, file.name);
+			paths.set(file.id, path);
+			return path;
+		};
+		const cache = new Map<string, ResolvedFile>();
+		const entries: Entry[] = [];
+		const settled = new Map<number, boolean>([[rootId, true]]);
+		const isVisible = (file: KDriveFile): boolean => {
+			let known = settled.get(file.id);
+			if (known === undefined) {
+				const parent = byId.get(file.parent_id ?? -1);
+				known =
+					isSettled(file) &&
+					(file.parent_id === rootId ||
+						(parent !== undefined && isVisible(parent)));
+				settled.set(file.id, known);
+			}
+			return known;
+		};
+		for (const file of files) {
+			const path = pathOf(file);
+			if (path === null) {
+				continue; // not connected to the root (e.g. a trashed parent)
+			}
+			const drivePath = this.connection.drivePath(path);
+			if (cache.has(drivePath)) {
+				throw ambiguous(path);
+			}
+			cache.set(drivePath, {
+				id: file.id,
+				kind: file.type === "dir" ? "folder" : "file",
+			});
+			if (isVisible(file)) {
+				entries.push(toEntry(path, file));
+			}
+		}
+		this.connection.resolver.replaceSubtree(rootPath, cache);
+		return entries;
+	}
+
+	/**
+	 * Lists the subtree folder by folder. Subfolders deleted during the walk
+	 * are skipped.
+	 */
+	private async walk(rootPath: string, rootId: number): Promise<Entry[]> {
+		const { resolver } = this.connection;
 		const result: Entry[] = [];
-		const pending: { path: string; children: KDriveFile[] }[] = [
-			{ path: "", children: rootChildren },
-		];
+		const pending: { path: string; id: number }[] = [{ path: "", id: rootId }];
 		for (let next = pending.pop(); next; next = pending.pop()) {
-			const entries = this.toEntries(next.path, next.children);
-			for (const [i, entry] of entries.entries()) {
+			const drivePath =
+				next.path === "" ? rootPath : this.connection.drivePath(next.path);
+			let children: KDriveFile[];
+			try {
+				children = await resolver.relist(drivePath, next.id);
+			} catch (error) {
+				if (!(error instanceof NotFoundError) || next.path === "") {
+					throw error;
+				}
+				resolver.invalidate(drivePath);
+				continue;
+			}
+			for (const [entry, file] of this.toEntries(next.path, children)) {
 				result.push(entry);
-				const file = next.children[i];
-				if (entry.kind === "folder" && file) {
-					const children = await this.connection.resolver.relist(
-						this.connection.drivePath(entry.path),
-						file.id,
-					);
-					pending.push({ path: entry.path, children });
+				if (entry.kind === "folder") {
+					pending.push({ path: entry.path, id: file.id });
 				}
 			}
 		}
@@ -104,7 +200,8 @@ export class KDriveBackend implements Backend {
 			if (matches.length > 1) {
 				throw ambiguous(path);
 			}
-			return matches[0] ? toEntry(path, matches[0]) : null;
+			const match = matches[0];
+			return match && isSettled(match) ? toEntry(path, match) : null;
 		} catch (error) {
 			if (error instanceof NotFoundError) {
 				return null;
@@ -168,17 +265,28 @@ export class KDriveBackend implements Backend {
 		}
 	}
 
-	/** Maps children of the vault folder `folder` to entries, in order. */
-	private toEntries(folder: string, children: KDriveFile[]): Entry[] {
+	/**
+	 * Maps the settled children of the vault folder `folder` to entries, in
+	 * order, paired with their kDrive files.
+	 * @throws ConflictError if two names are equal after NFC normalisation.
+	 */
+	private toEntries(
+		folder: string,
+		children: KDriveFile[],
+	): [Entry, KDriveFile][] {
 		const seen = new Set<string>();
-		return children.map((child) => {
+		const result: [Entry, KDriveFile][] = [];
+		for (const child of children) {
 			const path = joinPath(folder, child.name);
 			if (seen.has(path)) {
 				throw ambiguous(path);
 			}
 			seen.add(path);
-			return toEntry(path, child);
-		});
+			if (isSettled(child)) {
+				result.push([toEntry(path, child), child]);
+			}
+		}
+		return result;
 	}
 }
 

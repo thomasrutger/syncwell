@@ -46,20 +46,19 @@ export interface KDriveFile {
 	id: number;
 	name: string;
 	type: "dir" | "file" | string;
-	/** `trashed`, `trash_inherited`, `ok`, `locked`, `uploading` or null. */
+	/** `ok`, `locked`, `uploading`, `trashed`, `trash_inherited` or null. */
 	status?: string | null;
 	/** Size in bytes (files only). */
-	size?: number;
+	size?: number | null;
 	/** Modification time in seconds since the Unix epoch. */
-	last_modified_at?: number;
-	/** Content hash, requested with `with=hash`. */
-	hash?: string;
-	/** ETag, requested with `with=etag`. */
-	etag?: string;
+	last_modified_at: number;
+	parent_id?: number;
+	/** Content hash (e.g. `xxh3:...`), requested with `with=hash`; null while not computed. */
+	hash?: string | null;
 }
 
 /** Extra fields requested for every file or directory. */
-const FILE_FIELDS = "hash,etag";
+const FILE_FIELDS = "hash";
 
 export type Query = Record<string, string | number | undefined>;
 
@@ -134,6 +133,17 @@ export class KDriveClient {
 		return this.getAll<KDriveFile>(
 			`/3/drive/${this.driveId}/files/${dirId}/files`,
 			{ with: FILE_FIELDS },
+		);
+	}
+
+	/**
+	 * Lists everything below a directory, recursively, following pagination.
+	 * Not supported on the drive root (id 1).
+	 */
+	listDescendants(dirId: number): Promise<KDriveFile[]> {
+		return this.getAll<KDriveFile>(
+			`/3/drive/${this.driveId}/files/${dirId}/files`,
+			{ with: FILE_FIELDS, depth: "unlimited" },
 		);
 	}
 

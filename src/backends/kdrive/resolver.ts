@@ -123,6 +123,21 @@ export class PathResolver {
 		}
 	}
 
+	/**
+	 * Replaces the cached subtree below the folder at `rootPath` with
+	 * `files`, which maps drive-relative paths below it to files.
+	 */
+	replaceSubtree(rootPath: string, files: Map<string, ResolvedFile>): void {
+		const root = this.cache.get(rootPath);
+		this.invalidate(rootPath);
+		if (root) {
+			this.cache.set(rootPath, root);
+		}
+		for (const [path, file] of files) {
+			this.cache.set(path, file);
+		}
+	}
+
 	/** Forgets everything except the drive root. */
 	clear(): void {
 		const root = this.cache.get("");
