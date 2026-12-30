@@ -7,7 +7,7 @@ import {
 	OtherBackendError,
 	RateLimitError,
 } from "../backend";
-import { KDriveBusyError } from "./errors";
+import { KDriveBusyError, KDriveForbiddenError } from "./errors";
 
 export const KDRIVE_API_BASE = "https://api.infomaniak.com";
 
@@ -76,7 +76,10 @@ export interface KDriveActivity {
 	/** E.g. `file_create`, `file_update`, `file_rename`, `file_trash`. */
 	action: string;
 	file_id: number;
-	/** Drive path after the activity, e.g. `/Private/notes/a.md`. */
+	/**
+	 * Drive path after the activity, e.g. `/Private/notes/a.md` (format
+	 * assumed from the spec's example, unverified).
+	 */
 	new_path?: string | null;
 	/** Drive path before the activity (renames and moves). */
 	old_path?: string | null;
@@ -276,9 +279,13 @@ export class KDriveClient {
 
 	/**
 	 * Lists the activities of a folder and everything below it (the whole
-	 * drive for the root, id 1) since `fromDate` (seconds, inclusive),
-	 * following pagination. Without `fromDate`, fetches only one small page,
-	 * e.g. to learn the server time from `responseAt`.
+	 * drive for the root, id 1) since `fromDate` (seconds), following
+	 * pagination. Without `fromDate`, fetches only one small page, e.g. to
+	 * learn the server time from `responseAt`.
+	 *
+	 * Unverified: `from_date` is not in the published v3 spec (which lists
+	 * `from` without a unit); it is what Infomaniak's own kDrive apps send.
+	 * Callers must not rely on it being applied or inclusive.
 	 */
 	async listActivities(
 		folderId: number,
@@ -585,7 +592,7 @@ function toBackendError(
 		);
 	}
 	if (status === 403) {
-		return new AuthError(
+		return new KDriveForbiddenError(
 			`kDrive denied access (${code ?? "forbidden"}): check that the API token has the kDrive scope and that your account has permission for this drive and folder. ${suffix}`,
 		);
 	}

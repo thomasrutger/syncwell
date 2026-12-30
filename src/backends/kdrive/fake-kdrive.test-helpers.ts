@@ -32,6 +32,10 @@ export interface FakeKDriveOptions {
 	withoutEtag?: boolean;
 	/** Answer the activity endpoints with HTTP 404 `route_not_found`. */
 	withoutActivities?: boolean;
+	/** Ignore `with=file` in activity listings. */
+	withoutFileDetails?: boolean;
+	/** Answer the activity endpoints with HTTP 403 `forbidden`. */
+	forbiddenActivities?: boolean;
 	/** Return activities from the whole drive, ignoring the folder scope. */
 	unscopedActivities?: boolean;
 	/** Omit `response_at` from activity responses. */
@@ -67,6 +71,8 @@ export class FakeKDrive {
 	readonly locked = new Set<number>();
 	/** Ids of items reported with status `uploading`. */
 	readonly uploading = new Set<number>();
+	/** Called after each activity listing is computed, to inject races. */
+	afterActivities?: () => void;
 	/** Server time in seconds, used for activities; tests may advance it. */
 	clock = 1_700_000_000;
 	/** The activity log, oldest first; tests may append to it. */
@@ -257,6 +263,9 @@ export class FakeKDrive {
 		if (this.options.withoutActivities) {
 			return error(404, "route_not_found");
 		}
+		if (this.options.forbiddenActivities) {
+			return error(403, "forbidden");
+		}
 		const dir = this.live(id);
 		if (dir?.type !== "dir") {
 			return error(404, "object_not_found");
@@ -272,15 +281,20 @@ export class FakeKDrive {
 		const items = this.activities
 			.filter(
 				(a) =>
-					a.created_at >= from &&
+					!(a.created_at < from) &&
 					(this.options.unscopedActivities ||
 						inside(a.new_path) ||
 						inside(a.old_path)),
 			)
 			.map((a) => {
+				// Activities pushed by tests may set `file` themselves.
+				if ("file" in a || this.options.withoutFileDetails) {
+					return a;
+				}
 				const node = this.nodes.get(a.file_id);
 				return { ...a, file: node ? this.toFile(node) : null };
 			});
+		this.afterActivities?.();
 		const limit = Number(url.searchParams.get("limit") ?? 10);
 		const start = Number(url.searchParams.get("cursor") ?? 0);
 		const more = start + limit < items.length;

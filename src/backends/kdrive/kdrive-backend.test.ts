@@ -817,13 +817,16 @@ describe("KDriveBackend changesSince", () => {
 		).toEqual(["b", "b/sub", "b/sub/x.md"]);
 
 		drive.move(folderId, { name: "c" });
-		expect(await next()).toEqual([
-			{
-				type: "moved",
-				from: "b",
-				entry: expect.objectContaining({ path: "c", kind: "folder" }),
-			},
-		]);
+		const moved = await next();
+		expect(moved[0]).toEqual({
+			type: "moved",
+			from: "b",
+			entry: expect.objectContaining({ path: "c", kind: "folder" }),
+		});
+		// The subtree too, in case the old path was never known.
+		expect(
+			moved.slice(1).map((c) => c.type === "changed" && c.entry.path),
+		).toEqual(["c/sub", "c/sub/x.md"]);
 	});
 
 	it("reports folders moved in or restored with their subtree", async () => {
@@ -914,6 +917,7 @@ describe("KDriveBackend changesSince", () => {
 			action: "file_update",
 			file_id: 9_999,
 			new_path: "/Private/vault/x.md",
+			file: null,
 			...extra,
 		});
 
@@ -923,11 +927,21 @@ describe("KDriveBackend changesSince", () => {
 			["a path outside the folder", { new_path: "/Elsewhere/x.md" }],
 			["a missing path", { new_path: undefined }],
 			["a move without its old path", { action: "file_move" }],
+			["a timestamp as text", { created_at: "2023-11-14T22:13:20Z" }],
+			["a timestamp in milliseconds", { created_at: 1_700_000_000_000 }],
 		])("for %s", async (_, extra) => {
 			const { drive, backend, cursor } = await start({
 				unscopedActivities: true,
 			});
 			drive.activities.push(activity(extra));
+			expect(await backend.changesSince(cursor())).toEqual({ type: "reset" });
+		});
+
+		it("without file details (with=file ignored)", async () => {
+			const { drive, backend, vault, cursor } = await start({
+				withoutFileDetails: true,
+			});
+			drive.addFile(vault, "a.md", "a");
 			expect(await backend.changesSince(cursor())).toEqual({ type: "reset" });
 		});
 
@@ -956,9 +970,10 @@ describe("KDriveBackend changesSince", () => {
 			});
 		});
 
-		it("without the activity endpoint or server time", async () => {
+		it("without access to the activity endpoint or server time", async () => {
 			for (const options of [
 				{ withoutActivities: true },
+				{ forbiddenActivities: true },
 				{ withoutResponseAt: true },
 			]) {
 				const { backend } = fakeBackend(options);
@@ -966,11 +981,109 @@ describe("KDriveBackend changesSince", () => {
 			}
 		});
 
+		it("for a live item not at the path the log names", async () => {
+			const drive = new FakeKDrive();
+			const backend = new KDriveBackend(
+				new KDriveConnection(
+					{ ...fakeConfig, remoteFolder: "" },
+					drive.request,
+				),
+			);
+			const begin = await backend.changesSince(null);
+			if (begin.type !== "changes") throw new Error("expected changes");
+			drive.addFile(1, "top.md", "t");
+			const logged = drive.activities[drive.activities.length - 1];
+			if (logged) logged.new_path = "/My kDrive/top.md";
+			expect(await backend.changesSince(begin.cursor)).toEqual({
+				type: "reset",
+			});
+		});
+
+		it("when too many activities would enlarge the cursor", async () => {
+			const { drive, backend, vault, cursor } = await start();
+			for (let i = 0; i <= 1000; i++) {
+				drive.log("file_access", vault);
+			}
+			expect(await backend.changesSince(cursor())).toEqual({ type: "reset" });
+		});
+
 		it("for a cursor of another format", async () => {
 			const { backend, cursor } = await start();
 			const other = cursor().replace(/^kdrive-activities\.v1/, "x");
 			expect(await backend.changesSince(other)).toEqual({ type: "reset" });
 		});
+	});
+
+	it("keeps a snapshot in step with listings despite racing moves", async () => {
+		const { drive, backend, vault } = await start();
+		const a = drive.mkdirs("Private/vault/a");
+		drive.addFile(drive.mkdirs("Private/vault/a/sub"), "x.md", "x");
+		const snapshot = new Map<string, string | undefined>();
+		const relist = async () => {
+			snapshot.clear();
+			for (const e of await listTree(backend)) snapshot.set(e.path, e.id);
+		};
+		let cursor = "";
+		const sync = async () => {
+			const result = await backend.changesSince(cursor);
+			if (result.type === "reset") {
+				const begin = await backend.changesSince(null);
+				if (begin.type !== "changes") throw new Error("expected changes");
+				cursor = begin.cursor;
+				await relist();
+				return;
+			}
+			cursor = result.cursor;
+			for (const c of result.changes) {
+				const gone =
+					c.type === "changed"
+						? undefined
+						: c.type === "moved"
+							? c.from
+							: c.path;
+				if (gone !== undefined) {
+					for (const p of [...snapshot.keys()]) {
+						if (p === gone || p.startsWith(`${gone}/`)) {
+							const rest = p.slice(gone.length);
+							snapshot.delete(p);
+							if (c.type === "moved" && rest !== "") {
+								snapshot.set(c.entry.path + rest, undefined);
+							}
+						}
+					}
+				}
+				if (c.type !== "deleted") snapshot.set(c.entry.path, c.entry.id);
+			}
+		};
+		const begin = await backend.changesSince(null);
+		if (begin.type !== "changes") throw new Error("expected changes");
+		cursor = begin.cursor;
+		await relist();
+		const steps: [() => void, () => void][] = [
+			[() => drive.move(a, { name: "b" }), () => drive.move(a, { name: "c" })],
+			[() => drive.move(a, { name: "d" }), () => undefined],
+			[
+				() => drive.move(a, { parent: drive.mkdirs("Private") }),
+				() => drive.move(a, { parent: vault }),
+			],
+			[
+				() => drive.move(a, { trash: true }),
+				() => drive.move(a, { trash: false }),
+			],
+		];
+		for (const [before, during] of steps) {
+			before();
+			drive.afterActivities = () => {
+				drive.afterActivities = undefined;
+				during();
+			};
+			await sync();
+			await sync();
+			const listed = new Map(
+				(await listTree(backend)).map((e) => [e.path, e.id]),
+			);
+			expect([...snapshot.keys()].sort()).toEqual([...listed.keys()].sort());
+		}
 	});
 
 	it("reads the log of the drive root without a folder id", async () => {

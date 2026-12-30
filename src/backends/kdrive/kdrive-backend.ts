@@ -20,15 +20,17 @@ import {
 import {
 	ACTIVITY_OVERLAP_S,
 	encodeCursor,
+	isSeconds,
 	MAX_ACTIVITIES,
 	MAX_CURSOR_AGE_S,
+	MAX_SEEN,
 	parseCursor,
 	type TouchedPaths,
 	touchedPaths,
 } from "./changes";
 import { isValidEtag, type KDriveFile } from "./client";
 import type { KDriveConnection } from "./connection";
-import { KDriveBusyError } from "./errors";
+import { KDriveBusyError, KDriveForbiddenError } from "./errors";
 import { KDRIVE_ROOT_ID, type ResolvedFile } from "./resolver";
 
 /** Maps a kDrive file or directory to a backend entry at `path`. */
@@ -99,8 +101,9 @@ interface Located {
  * activities name the touched paths, and each one is then looked up fresh,
  * so the reported changes describe the current state. It returns `reset`
  * whenever the log cannot be trusted to be complete (unknown actions,
- * unexpected paths, the remote folder itself changed, a cursor older than
- * `MAX_CURSOR_AGE_S`, or the endpoint is unavailable).
+ * unexpected paths or timestamps, the remote folder itself changed, a cursor
+ * older than `MAX_CURSOR_AGE_S`, too many activities, or the endpoint is
+ * unavailable). See `changes.ts` for the API details that are unverified.
  */
 export class KDriveBackend implements Backend {
 	readonly mtimePrecisionMs = 1000;
@@ -454,7 +457,7 @@ export class KDriveBackend implements Backend {
 			let since = parsed?.since;
 			if (since === undefined) {
 				const { responseAt } = await client.listActivities(root.id);
-				if (responseAt === undefined) {
+				if (!isSeconds(responseAt)) {
 					return { type: "reset" };
 				}
 				since = responseAt - ACTIVITY_OVERLAP_S;
@@ -468,12 +471,24 @@ export class KDriveBackend implements Backend {
 			const { responseAt } = log;
 			if (
 				log.truncated ||
-				responseAt === undefined ||
-				responseAt - since > MAX_CURSOR_AGE_S
+				log.activities.length > MAX_ACTIVITIES ||
+				!isSeconds(responseAt) ||
+				responseAt - since > MAX_CURSOR_AGE_S ||
+				// Timestamps in another unit or format would silently drop activities.
+				log.activities.some(
+					(a) => !isSeconds(a.created_at) || a.created_at > responseAt + 3600,
+				)
 			) {
 				return { type: "reset" };
 			}
 			const activities = log.activities.filter((a) => a.created_at >= since);
+			const next = Math.max(since, responseAt - ACTIVITY_OVERLAP_S);
+			const seenNext = activities
+				.filter((a) => a.created_at >= next)
+				.map((a) => a.id);
+			if (seenNext.length > MAX_SEEN) {
+				return { type: "reset" };
+			}
 			let changes: Change[] = [];
 			if (parsed) {
 				const seen = new Set(parsed.seen);
@@ -482,27 +497,25 @@ export class KDriveBackend implements Backend {
 					root.id,
 					this.connection.config.remoteFolder,
 				);
-				if (touched === null) {
+				const current = touched && (await this.currentState(touched));
+				if (!current) {
 					return { type: "reset" };
 				}
-				changes = await this.currentState(touched);
+				changes = current;
 			}
-			const next = Math.max(since, responseAt - ACTIVITY_OVERLAP_S);
 			return {
 				type: "changes",
 				changes,
-				cursor: encodeCursor({
-					rootId: root.id,
-					since: next,
-					seen: activities.filter((a) => a.created_at >= next).map((a) => a.id),
-				}),
+				cursor: encodeCursor({ rootId: root.id, since: next, seen: seenNext }),
 			};
 		} catch (error) {
-			// The activity endpoint is missing or rejected the query, or the
-			// remote folder was replaced: fall back to a full listing.
+			// The activity endpoint is missing, forbidden or rejected the query,
+			// or the remote folder was replaced: fall back to a full listing,
+			// which reports a real permission problem itself.
 			if (
 				error instanceof OtherBackendError ||
-				error instanceof NotFoundError
+				error instanceof NotFoundError ||
+				error instanceof KDriveForbiddenError
 			) {
 				resolver.invalidate(rootPath);
 				return { type: "reset" };
@@ -514,10 +527,13 @@ export class KDriveBackend implements Backend {
 	/**
 	 * Looks up every touched path and reports its current state: moves
 	 * first, then deletions, then changed entries (parents first). A folder
-	 * that exists is reported with its whole subtree, since a folder moved in
-	 * or restored brings descendants without activities of their own.
+	 * that exists, also a moved one, is reported with its whole subtree: a
+	 * folder moved in or restored brings descendants without activities of
+	 * their own, and a moved folder may be unknown at its old path if an
+	 * earlier call saw it mid-move. Returns `null` if a live item is not
+	 * where the log says, so the log's paths cannot be trusted.
 	 */
-	private async currentState(touched: TouchedPaths): Promise<Change[]> {
+	private async currentState(touched: TouchedPaths): Promise<Change[] | null> {
 		const listings = new Map<
 			string,
 			Promise<{ id: number; children: KDriveFile[] } | null>
@@ -543,24 +559,39 @@ export class KDriveBackend implements Backend {
 			requireSettled(path, file);
 			return toEntry(path, file);
 		};
+		const mismatch = (path: string, entry: Entry | null): boolean => {
+			const id = touched.expected.get(path);
+			return id !== undefined && entry?.id !== String(id);
+		};
 
 		const moves: Change[] = [];
+		const changed = new Map<string, Entry>();
 		const pending = new Map(touched.paths);
 		for (const move of touched.moves) {
 			const [before, after] = await Promise.all([
 				lookup(move.from),
 				lookup(move.to),
 			]);
+			if (mismatch(move.from, before) || mismatch(move.to, after)) {
+				return null;
+			}
 			if (before === null && after?.id === String(move.fileId)) {
 				moves.push({ type: "moved", from: move.from, entry: after });
 				pending.delete(move.from);
 				pending.delete(move.to);
+				if (after.kind === "folder") {
+					for (const child of await this.subtree(after.path)) {
+						changed.set(child.path, child);
+					}
+				}
 			}
 		}
 		const deleted: Change[] = [];
-		const changed = new Map<string, Entry>();
 		for (const [path, kind] of [...pending].sort(([a], [b]) => compare(a, b))) {
 			const entry = await lookup(path);
+			if (mismatch(path, entry)) {
+				return null;
+			}
 			if (entry === null) {
 				deleted.push({ type: "deleted", path, kind: deletedKind(kind) });
 				continue;

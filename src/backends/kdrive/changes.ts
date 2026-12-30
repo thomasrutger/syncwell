@@ -7,6 +7,17 @@ import type { KDriveActivity } from "./client";
  * then looks at the current state of each touched path, so every reported
  * change is true at the time it is reported. Anything the log cannot
  * describe reliably makes the backend ask for a full listing instead.
+ *
+ * Unverified against the live API (the published v3 spec is incomplete):
+ * - the `from_date` query parameter (seconds), taken from Infomaniak's own
+ *   kDrive apps. The spec lists `from`, whose unit it does not define; a
+ *   timestamp sent as `from` could filter out everything if it meant
+ *   something else, so it is not sent. If `from_date` is ignored, the whole
+ *   log is read (activities before the cursor are dropped), which is safe
+ *   but slow, and resets once it exceeds {@link MAX_ACTIVITIES};
+ * - the format of `new_path`/`old_path` (`/<drive path>`). Paths of live
+ *   items are checked against their ids, so a different format resets;
+ * - the delay before an activity becomes visible ({@link ACTIVITY_OVERLAP_S}).
  */
 
 /**
@@ -24,6 +35,22 @@ export const MAX_CURSOR_AGE_S = 7 * 24 * 3600;
 
 /** More activities than this in one request need a full listing. */
 export const MAX_ACTIVITIES = 20_000;
+
+/**
+ * Most activity ids kept in a cursor (those within the overlap window); a
+ * busier window needs a full listing, so cursors stay small.
+ */
+export const MAX_SEEN = 1000;
+
+/**
+ * Whether `value` looks like a Unix time in whole seconds (between 2001 and
+ * 5138), so milliseconds or strings are rejected.
+ */
+export function isSeconds(value: unknown): value is number {
+	return (
+		Number.isInteger(value) && Number(value) >= 1e9 && Number(value) < 1e11
+	);
+}
 
 /** Position in the activity log, encoded in the cursor string. */
 export interface ActivityCursor {
@@ -111,6 +138,11 @@ export interface TouchedPaths {
 	paths: Map<string, EntryKind | undefined>;
 	/** Moves whose paths no other activity touches. */
 	moves: MoveCandidate[];
+	/**
+	 * Paths where, according to the log, a live item with this id is now.
+	 * If the lookup finds something else, the log's paths cannot be trusted.
+	 */
+	expected: Map<string, number>;
 }
 
 /**
@@ -169,7 +201,13 @@ export function touchedPaths(
 	const touchedBy = new Map<string, Set<number>>();
 	const byFile = new Map<
 		number,
-		{ onlyMoves: boolean; from?: string | null; to?: string | null }
+		{
+			onlyMoves: boolean;
+			from?: string | null;
+			to?: string | null;
+			/** Path after the last activity, if the item is live now. */
+			live?: string | null;
+		}
 	>();
 	for (const activity of sorted) {
 		const { action } = activity;
@@ -179,7 +217,11 @@ export function touchedPaths(
 		const isMove = MOVE_ACTIONS.has(action);
 		if (
 			(!isMove && !CONTENT_ACTIONS.has(action)) ||
-			activity.file_id === rootId
+			activity.file_id === rootId ||
+			!Number.isInteger(activity.id) ||
+			!Number.isInteger(activity.file_id) ||
+			// Without `with=file`, paths could not be checked against ids.
+			activity.file === undefined
 		) {
 			return null;
 		}
@@ -212,7 +254,22 @@ export function touchedPaths(
 		} else {
 			track.onlyMoves = false;
 		}
+		const file = activity.file;
+		track.live =
+			file && file.status !== "trashed" && file.status !== "trash_inherited"
+				? newPath
+				: null;
 		byFile.set(activity.file_id, track);
+	}
+	const expected = new Map<string, number>();
+	for (const [fileId, track] of byFile) {
+		if (track.live === undefined || track.live === null) {
+			continue;
+		}
+		if (expected.has(track.live)) {
+			return null;
+		}
+		expected.set(track.live, fileId);
 	}
 	const moves: MoveCandidate[] = [];
 	for (const [fileId, track] of byFile) {
@@ -229,5 +286,5 @@ export function touchedPaths(
 			moves.push({ fileId, from, to });
 		}
 	}
-	return { paths, moves };
+	return { paths, moves, expected };
 }
