@@ -30,8 +30,9 @@
  *   listing, then again by the backend (`DeleteOptions.onlyIfEmpty`) right
  *   before deleting. Without an atomic backend check, a child created in
  *   that last short window goes to the trash with the folder.
- * - Conflicts are delegated to a {@link ConflictResolver}; the default keeps
- *   both sides untouched and reports the conflict as pending.
+ * - Conflicts are delegated to a {@link ConflictResolver} (the keep-both
+ *   resolver is in `conflict.ts`); the default keeps both sides untouched
+ *   and reports the conflict as pending.
  */
 
 import {
@@ -64,8 +65,12 @@ export interface ConflictContext {
 
 /** Outcome of {@link ConflictResolver.resolve}. */
 export type ConflictResolution =
-	/** Resolved; the executor applies `updates` to the state. */
-	| { resolved: true; updates: StateUpdate[] }
+	/**
+	 * Resolved; the executor applies `updates` to the state. `copies` lists
+	 * the conflict copies created, reported in
+	 * {@link ExecuteResult.conflictCopies}.
+	 */
+	| { resolved: true; updates: StateUpdate[]; copies?: string[] }
 	/** Left as is; reported as a pending conflict. */
 	| { resolved: false; reason?: string };
 
@@ -142,6 +147,8 @@ export interface ExecuteResult {
 	skipped: ActionSkip[];
 	/** Conflicts left for the user (skipped with `conflict-pending`). */
 	pendingConflicts: ConflictAction[];
+	/** Paths of the conflict copies created by this run, to notify the user. */
+	conflictCopies: string[];
 	/**
 	 * Set when the run stopped early; the actions after it were not tried.
 	 * `error` is the backend or state error, or the abort reason.
@@ -170,7 +177,7 @@ class StateError extends Error {
 }
 
 type Outcome =
-	| { type: "done"; updates: StateUpdate[] }
+	| { type: "done"; updates: StateUpdate[]; copies?: string[] }
 	| { type: "skipped"; reason: ActionSkip["reason"]; detail?: string };
 
 const DONE: Outcome = { type: "done", updates: [] };
@@ -227,6 +234,7 @@ class Executor {
 			failed: [],
 			skipped: [],
 			pendingConflicts: [],
+			conflictCopies: [],
 			aborted: null,
 		};
 		const { signal, onProgress, state } = this.options;
@@ -260,6 +268,7 @@ class Executor {
 					}
 					if (outcome?.type === "done") {
 						result.completed[action.type]++;
+						result.conflictCopies.push(...(outcome.copies ?? []));
 						await this.update(outcome.updates);
 					} else if (outcome?.type === "skipped") {
 						this.markUnfinished(action);
@@ -430,7 +439,11 @@ class Executor {
 			state: this.options.state,
 		});
 		return resolution.resolved
-			? { type: "done", updates: resolution.updates }
+			? {
+					type: "done",
+					updates: resolution.updates,
+					copies: resolution.copies,
+				}
 			: {
 					type: "skipped",
 					reason: "conflict-pending",
