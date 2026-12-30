@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
 	type Backend,
 	type BackendError,
@@ -13,6 +13,17 @@ import {
  * Creates a backend whose root is an empty folder. Each test calls it once.
  */
 export type BackendFactory = () => Backend | Promise<Backend>;
+
+/** Options for {@link runBackendContractTests}. */
+export interface ContractTestOptions {
+	/**
+	 * Called after each test for every backend the factory created in it,
+	 * e.g. to remove a remote test folder or a temporary directory.
+	 */
+	cleanup?: (backend: Backend) => void | Promise<void>;
+	/** Per-test timeout in milliseconds, e.g. for slow remote backends. */
+	timeoutMs?: number;
+}
 
 const MTIME = Date.UTC(2024, 0, 2, 3, 4, 5, 678);
 
@@ -46,12 +57,28 @@ async function rejectsWith(
  */
 export function runBackendContractTests(
 	name: string,
-	factory: BackendFactory,
+	createBackend: BackendFactory,
+	options: ContractTestOptions = {},
 ): void {
+	const created: Backend[] = [];
+	const factory = async (): Promise<Backend> => {
+		const backend = await createBackend();
+		created.push(backend);
+		return backend;
+	};
 	const write = (b: Backend, path: string, content: string, mtime = MTIME) =>
 		b.write(path, bytes(content), { mtime });
 
-	describe(`${name} (backend contract)`, () => {
+	describe(`${name} (backend contract)`, { timeout: options.timeoutMs }, () => {
+		afterEach(async () => {
+			const backends = created.splice(0);
+			if (options.cleanup) {
+				for (const backend of backends) {
+					await options.cleanup(backend);
+				}
+			}
+		});
+
 		it("stats the root as an empty folder", async () => {
 			const b = await factory();
 			expect(await b.stat("")).toMatchObject({ path: "", kind: "folder" });
@@ -135,6 +162,22 @@ export function runBackendContractTests(
 			it("returns null when statting a missing path", async () => {
 				const b = await factory();
 				expect(await b.stat("missing.md")).toBeNull();
+				expect(await b.stat("missing/a.md")).toBeNull();
+			});
+
+			it("reports the written mtime from list and listTree", async () => {
+				const b = await factory();
+				await b.mkdir("dir");
+				const top = await write(b, "a.md", "x");
+				const nested = await write(b, "dir/b.md", "y");
+				expect((await b.list("")).find((e) => e.path === "a.md")?.mtime).toBe(
+					top.mtime,
+				);
+				const tree = await listTree(b);
+				expect(tree.find((e) => e.path === "a.md")?.mtime).toBe(top.mtime);
+				expect(tree.find((e) => e.path === "dir/b.md")?.mtime).toBe(
+					nested.mtime,
+				);
 			});
 
 			it("keeps non-ASCII names", async () => {
@@ -276,6 +319,20 @@ export function runBackendContractTests(
 				expect(paths(await b.list(""))).toEqual(["note.md"]);
 			});
 
+			it("renames a folder with children when only the case changes", async () => {
+				const b = await factory();
+				await b.mkdir("Dir/Sub");
+				await write(b, "Dir/Sub/x.md", "x");
+				const entry = await b.rename("Dir", "dir");
+				expect(entry).toMatchObject({ path: "dir", kind: "folder" });
+				expect(paths(await listTree(b))).toEqual([
+					"dir",
+					"dir/Sub",
+					"dir/Sub/x.md",
+				]);
+				expect(text(await b.read("dir/Sub/x.md"))).toBe("x");
+			});
+
 			it("rejects a missing source or target parent", async () => {
 				const b = await factory();
 				await rejectsWith(b.rename("missing.md", "b.md"), NotFoundError);
@@ -372,6 +429,14 @@ export function runBackendContractTests(
 				await b.delete("before.md");
 				const second = await changesOf(b, first.cursor);
 				expect(touched(second.changes)).toContain("moved.md");
+				const oldPathGone = second.changes.some(
+					(c) =>
+						(c.type === "moved" &&
+							c.from === "new.md" &&
+							c.entry.path === "moved.md") ||
+						(c.type === "deleted" && c.path === "new.md"),
+				);
+				expect(oldPathGone).toBe(true);
 				expect(second.changes).toContainEqual({
 					type: "deleted",
 					path: "before.md",

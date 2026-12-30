@@ -6,7 +6,14 @@ import { MemoryBackend } from "./memory-backend";
 const bytes = (text: string): ArrayBuffer =>
 	new TextEncoder().encode(text).buffer as ArrayBuffer;
 
-runBackendContractTests("MemoryBackend", () => new MemoryBackend());
+const cleaned: MemoryBackend[] = [];
+runBackendContractTests("MemoryBackend", () => new MemoryBackend(), {
+	cleanup: (b) => {
+		cleaned.push(b as MemoryBackend);
+	},
+	timeoutMs: 1000,
+});
+
 runBackendContractTests(
 	"MemoryBackend (1 s precision, no revisions, no fast paths)",
 	() =>
@@ -19,6 +26,10 @@ runBackendContractTests(
 );
 
 describe("MemoryBackend", () => {
+	it("runs the contract cleanup for each created backend", () => {
+		expect(cleaned.length).toBeGreaterThan(30);
+	});
+
 	it("rounds mtimes down to the configured precision", async () => {
 		const b = new MemoryBackend({ mtimePrecisionMs: 2000 });
 		const entry = await b.write("a.md", bytes("x"), { mtime: 5999 });
