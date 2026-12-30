@@ -12,7 +12,7 @@ export type {
 } from "./client";
 export type { KDriveConfig } from "./config";
 export { type CheckConnectionOptions, KDriveConnection } from "./connection";
-export { KDriveBackend } from "./kdrive-backend";
+export { KDriveBackend, KDriveBusyError } from "./kdrive-backend";
 
 /** Creates a kDrive connection; requests go through Obsidian's `requestUrl`. */
 export function createKDriveConnection(

@@ -124,6 +124,11 @@ export class KDriveClient {
 			if (!page.has_more || !page.cursor) {
 				return items;
 			}
+			if (page.cursor === cursor) {
+				throw new OtherBackendError(
+					`kDrive returned the same page cursor twice (GET ${path}).`,
+				);
+			}
 			cursor = page.cursor;
 		}
 	}

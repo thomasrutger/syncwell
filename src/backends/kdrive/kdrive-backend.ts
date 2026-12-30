@@ -4,6 +4,7 @@ import {
 	ConflictError,
 	type Entry,
 	joinPath,
+	NetworkError,
 	NotFoundError,
 	OtherBackendError,
 	type PreconditionOptions,
@@ -33,11 +34,26 @@ export function toEntry(path: string, file: KDriveFile): Entry {
 	return entry;
 }
 
-/** Whether a listed item is complete and should be synced. */
-function isSettled(file: KDriveFile): boolean {
-	return (
-		file.status == null || file.status === "ok" || file.status === "locked"
-	);
+/**
+ * Thrown when an item on kDrive is not in a final state (e.g. still
+ * uploading, or an unknown status). Hiding it would look like a remote
+ * deletion, so the sync must be retried later instead. It is a
+ * {@link NetworkError}, so the engine treats it as transient.
+ */
+export class KDriveBusyError extends NetworkError {}
+
+function isTrashed(file: KDriveFile): boolean {
+	return file.status === "trashed" || file.status === "trash_inherited";
+}
+
+/** @throws KDriveBusyError unless the item is in a final state. */
+function requireSettled(path: string, file: KDriveFile): void {
+	const { status } = file;
+	if (status != null && status !== "ok" && status !== "locked") {
+		throw new KDriveBusyError(
+			`"${path}" on kDrive is busy (status "${status}"); try again later.`,
+		);
+	}
 }
 
 /**
@@ -72,9 +88,12 @@ export class KDriveBackend implements Backend {
 			try {
 				if (root.id !== KDRIVE_ROOT_ID) {
 					try {
-						return await this.listDescendants(rootPath, root.id);
+						const entries = await this.listDescendants(rootPath, root.id);
+						if (entries !== null) {
+							return entries;
+						}
 					} catch (error) {
-						// The server rejected depth=unlimited; walk folder by folder.
+						// The server rejected depth=unlimited: walk folder by folder.
 						if (!(error instanceof OtherBackendError)) {
 							throw error;
 						}
@@ -90,13 +109,17 @@ export class KDriveBackend implements Backend {
 		}
 	}
 
-	/** Lists the subtree in one paginated request and refreshes the cache. */
+	/**
+	 * Lists the subtree in one paginated request and refreshes the cache.
+	 * Returns `null` if the response is inconsistent (an item whose parent
+	 * chain does not reach the root), so the caller can walk instead.
+	 */
 	private async listDescendants(
 		rootPath: string,
 		rootId: number,
-	): Promise<Entry[]> {
+	): Promise<Entry[] | null> {
 		const files = (await this.connection.client.listDescendants(rootId)).filter(
-			(f) => f.status !== "trashed" && f.status !== "trash_inherited",
+			(f) => !isTrashed(f),
 		);
 		const byId = new Map(files.map((f) => [f.id, f]));
 		const paths = new Map<number, string | null>([[rootId, ""]]);
@@ -117,23 +140,10 @@ export class KDriveBackend implements Backend {
 		};
 		const cache = new Map<string, ResolvedFile>();
 		const entries: Entry[] = [];
-		const settled = new Map<number, boolean>([[rootId, true]]);
-		const isVisible = (file: KDriveFile): boolean => {
-			let known = settled.get(file.id);
-			if (known === undefined) {
-				const parent = byId.get(file.parent_id ?? -1);
-				known =
-					isSettled(file) &&
-					(file.parent_id === rootId ||
-						(parent !== undefined && isVisible(parent)));
-				settled.set(file.id, known);
-			}
-			return known;
-		};
 		for (const file of files) {
 			const path = pathOf(file);
 			if (path === null) {
-				continue; // not connected to the root (e.g. a trashed parent)
+				return null;
 			}
 			const drivePath = this.connection.drivePath(path);
 			if (cache.has(drivePath)) {
@@ -143,11 +153,13 @@ export class KDriveBackend implements Backend {
 				id: file.id,
 				kind: file.type === "dir" ? "folder" : "file",
 			});
-			if (isVisible(file)) {
-				entries.push(toEntry(path, file));
-			}
+			entries.push(toEntry(path, file));
 		}
+		// Checked after the loop so the cache is refreshed either way.
 		this.connection.resolver.replaceSubtree(rootPath, cache);
+		for (const [i, file] of files.entries()) {
+			requireSettled(entries[i]?.path ?? "", file);
+		}
 		return entries;
 	}
 
@@ -201,7 +213,11 @@ export class KDriveBackend implements Backend {
 				throw ambiguous(path);
 			}
 			const match = matches[0];
-			return match && isSettled(match) ? toEntry(path, match) : null;
+			if (!match) {
+				return null;
+			}
+			requireSettled(path, match);
+			return toEntry(path, match);
 		} catch (error) {
 			if (error instanceof NotFoundError) {
 				return null;
@@ -266,9 +282,10 @@ export class KDriveBackend implements Backend {
 	}
 
 	/**
-	 * Maps the settled children of the vault folder `folder` to entries, in
-	 * order, paired with their kDrive files.
+	 * Maps the children of the vault folder `folder` to entries, in order,
+	 * paired with their kDrive files.
 	 * @throws ConflictError if two names are equal after NFC normalisation.
+	 * @throws KDriveBusyError if a child is not in a final state.
 	 */
 	private toEntries(
 		folder: string,
@@ -282,9 +299,8 @@ export class KDriveBackend implements Backend {
 				throw ambiguous(path);
 			}
 			seen.add(path);
-			if (isSettled(child)) {
-				result.push([toEntry(path, child), child]);
-			}
+			requireSettled(path, child);
+			result.push([toEntry(path, child), child]);
 		}
 		return result;
 	}

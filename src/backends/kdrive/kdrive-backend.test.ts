@@ -8,7 +8,7 @@ import {
 import type { HttpRequest, HttpResponse, KDriveFile } from "./client";
 import { KDriveClient } from "./client";
 import { KDriveConnection } from "./connection";
-import { KDriveBackend, toEntry } from "./kdrive-backend";
+import { KDriveBackend, KDriveBusyError, toEntry } from "./kdrive-backend";
 
 const json = (status: number, body: unknown, headers = {}): HttpResponse => ({
 	status,
@@ -49,6 +49,8 @@ const sampleTree = (): Tree => ({
 interface FakeOptions {
 	/** Reject depth=unlimited with HTTP 400. */
 	noDepth?: boolean;
+	/** Omit `parent_id` of these ids in depth=unlimited listings. */
+	orphans?: number[];
 	/** Called before serving a listing of `dirId`; may mutate the tree. */
 	beforeList?: (dirId: number) => void;
 }
@@ -82,7 +84,14 @@ function fakeDrive(tree: Tree, options: FakeOptions = {}) {
 			if (url.searchParams.get("depth") === "unlimited") {
 				return options.noDepth || id === 1
 					? json(400, { result: "error", error: { code: "validation_failed" } })
-					: page(descendants(id), url);
+					: page(
+							descendants(id).map((f) =>
+								options.orphans?.includes(f.id)
+									? { ...f, parent_id: undefined }
+									: f,
+							),
+							url,
+						);
 			}
 			return page(withParents(id), url);
 		}
@@ -236,19 +245,67 @@ describe("KDriveBackend", () => {
 	});
 
 	it.each([{ noDepth: false }, { noDepth: true }])(
-		"excludes uploading items (%o)",
+		"ignores trashed items (%o)",
 		async (options) => {
 			const tree = sampleTree();
-			tree[11]?.push(file(70, "partial.md", { status: "uploading" }));
-			tree[21]?.push(file(71, "gone.md", { status: "trashed" }));
+			tree[11]?.push(file(70, "gone.md", { status: "trashed" }));
+			tree[21]?.push(file(71, "gone2.md", { status: "trash_inherited" }));
 			const { backend } = setup(tree, config.remoteFolder, options);
 			expect((await backend.listAll()).map((e) => e.path).sort()).toEqual(
 				allPaths,
 			);
-			expect((await backend.list("")).map((e) => e.path)).not.toContain(
-				"partial.md",
+			expect(await backend.stat("gone.md")).toBeNull();
+		},
+	);
+
+	it.each([
+		{ noDepth: false, status: "uploading" },
+		{ noDepth: true, status: "uploading" },
+		{ noDepth: false, status: "something_new" },
+		{ noDepth: true, status: "something_new" },
+	])(
+		"rejects as retryable when an item is busy (%o)",
+		async ({ noDepth, status }) => {
+			const tree = sampleTree();
+			tree[30]?.push(file(70, "partial.md", { status }));
+			const { backend } = setup(tree, config.remoteFolder, { noDepth });
+			await expect(backend.listAll()).rejects.toBeInstanceOf(KDriveBusyError);
+			await expect(backend.list("sub/deep")).rejects.toBeInstanceOf(
+				KDriveBusyError,
 			);
-			expect(await backend.stat("partial.md")).toBeNull();
+			const error = await backend.stat("sub/deep/partial.md").catch((e) => e);
+			expect(error).toBeInstanceOf(KDriveBusyError);
+			expect(error.code).toBe("network");
+		},
+	);
+
+	it.each([{ noDepth: false }, { noDepth: true }])(
+		"rejects when a folder with children has an unknown status (%o)",
+		async (options) => {
+			const tree = sampleTree();
+			tree[11] = [
+				file(20, "Note.md"),
+				{ ...dir(21, "sub"), status: "moving" },
+				file(22, "b.md"),
+			];
+			const { backend } = setup(tree, config.remoteFolder, options);
+			await expect(backend.listAll()).rejects.toBeInstanceOf(KDriveBusyError);
+			await expect(backend.stat("sub")).rejects.toBeInstanceOf(KDriveBusyError);
+		},
+	);
+
+	it.each([[[31]], [[20, 21, 22, 30, 31, 40]]])(
+		"falls back to the walk when depth items are orphaned (%o)",
+		async (orphans) => {
+			const { backend, drive } = setup(sampleTree(), config.remoteFolder, {
+				orphans,
+			});
+			expect((await backend.listAll()).map((e) => e.path).sort()).toEqual(
+				allPaths,
+			);
+			expect(drive.requests.some((r) => r.url.includes("/30/files"))).toBe(
+				true,
+			);
 		},
 	);
 
@@ -384,5 +441,17 @@ describe("KDriveClient rate limiting", () => {
 		expect(error).toBeInstanceOf(RateLimitError);
 		expect((error as RateLimitError).retryAfterMs).toBe(3_600_000);
 		expect(waits).toEqual([]);
+	});
+});
+
+describe("KDriveClient pagination", () => {
+	it("rejects a repeated cursor instead of looping", async () => {
+		let calls = 0;
+		const client = new KDriveClient("42", "secret", async () => {
+			calls++;
+			return ok([{ id: calls }], { has_more: true, cursor: "same" });
+		});
+		await expect(client.listChildren(5)).rejects.toThrow(/same page cursor/);
+		expect(calls).toBe(2);
 	});
 });

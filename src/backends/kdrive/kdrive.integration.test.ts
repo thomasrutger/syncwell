@@ -45,13 +45,18 @@ describe.skipIf(!token || !driveId || !folder)("kDrive (live)", () => {
 	});
 
 	it("lists and stats the test folder", async () => {
-		const backend = new KDriveBackend(
-			new KDriveConnection(config, nodeRequest),
-		);
-		await backend.checkConnection();
+		const conn = new KDriveConnection(config, nodeRequest);
+		const backend = new KDriveBackend(conn);
+		await conn.checkConnection({ createFolder: true });
+		// Nested folders check that depth=unlimited really recurses.
+		// TODO(#18, #23): also create and assert a nested file such as a/b/c.md.
+		await conn.resolver.ensureFolder(conn.drivePath("live-nested/a/b"));
 		expect(await backend.stat("")).toMatchObject({ path: "", kind: "folder" });
-		const entries = await backend.listAll();
-		expect(Array.isArray(entries)).toBe(true);
+		const paths = (await backend.listAll()).map((e) => e.path);
+		expect(paths).toContain("live-nested/a/b");
+		expect(await backend.stat("live-nested/a/b")).toMatchObject({
+			kind: "folder",
+		});
 		expect(await backend.stat("syncwell-missing-file.md")).toBeNull();
 	});
 
