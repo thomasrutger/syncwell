@@ -15,11 +15,15 @@
  *   whose update was lost looks new or changed next time, which leads to a
  *   copy, a link or a keep-both conflict, never to a deletion.
  * - A failing action is reported and retried by the next sync; the other
- *   actions still run. Actions inside a folder whose rename or creation
- *   failed are skipped, and so is the `forget` of a state record whose
- *   replacing action did not complete, so the record survives for the retry.
- * - A downloaded file is stat'ed after writing; if it no longer matches what
- *   was written (edited meanwhile) it is not recorded as synced. Errors that affect the whole backend (offline, busy,
+ *   actions still run. Actions on either name of a rename that did not
+ *   run, or inside a folder whose rename or creation failed, are skipped,
+ *   and so is the `forget` of a state record whose replacing action did not
+ *   complete, so the record survives for the retry.
+ * - A file is never deleted while another state record shares its
+ *   {@link pathKey}: the state cannot tell which case variant is current.
+ * - After a download the local file is stat'ed again, and after an upload
+ *   the local source is; if it no longer matches exactly (edited
+ *   meanwhile) the file is not recorded as synced. Errors that affect the whole backend (offline, busy,
  *   rate limited, bad credentials) and state save errors abort the run
  *   cleanly instead.
  * - Folder deletes with `onlyIfEmpty` only delete empty folders: checked by
@@ -192,6 +196,8 @@ class Executor {
 	private readonly resolver: ConflictResolver;
 	/** Path keys (per side) of folders whose rename or creation failed. */
 	private readonly blocked: Record<Side, string[]> = { local: [], remote: [] };
+	/** Path keys of renames that failed or were blocked (both names). */
+	private readonly renameKeys = new Set<string>();
 	/** Path keys of actions that failed, were blocked or were skipped. */
 	private readonly unfinished = new Set<string>();
 	/** Entries returned by file renames, by side and new path. */
@@ -232,6 +238,7 @@ class Executor {
 					break;
 				}
 				if (this.isBlocked(action)) {
+					this.block(action);
 					this.markUnfinished(action);
 					result.failed.push({ action, reason: "dependency" });
 				} else {
@@ -370,6 +377,7 @@ class Executor {
 			expected: target ? this.expected(to, target) : null,
 		});
 		await this.verifyWritten(to, path, data.byteLength, written);
+		if (from === "local") await this.verifySource(sourceEntry);
 		const copied = snapshotOf(sourceEntry);
 		const file: SyncedFile =
 			from === "local"
@@ -398,6 +406,20 @@ class Executor {
 		}
 		if (!ok) {
 			throw new ConflictError(`${path} changed while it was being written`);
+		}
+	}
+
+	/**
+	 * Checks that an uploaded local file still exactly matches its listing,
+	 * so an edit made during the upload is not recorded as synced (the
+	 * planner's mtime tolerance could otherwise hide it). Cheap: no network.
+	 * @throws ConflictError if it changed; the state is left as it was, so
+	 *   the next sync sees both sides changed and keeps both.
+	 */
+	private async verifySource(source: Entry): Promise<void> {
+		const now = await this.backends.local.stat(source.path);
+		if (!matchesExpected(now, snapshotOf(source))) {
+			throw new ConflictError(`${source.path} changed while uploading`);
 		}
 	}
 
@@ -451,6 +473,16 @@ class Executor {
 			await backend.delete(entry.path);
 			return DONE;
 		}
+		const key = pathKey(entry.path);
+		for (const [recorded] of this.options.state.entries()) {
+			if (recorded !== entry.path && pathKey(recorded) === key) {
+				// Two records for case variants of one name: the state cannot
+				// tell which side is current, so never delete on it.
+				throw new Error(
+					`Not deleting ${entry.path}: the state also records ${recorded}`,
+				);
+			}
+		}
 		await backend.delete(entry.path, {
 			expected: this.expected(side, entry),
 		});
@@ -473,10 +505,21 @@ class Executor {
 		return revision === undefined ? { size, mtime } : { revision, size, mtime };
 	}
 
-	/** Records the folders later actions depend on after a failed action. */
+	/**
+	 * Records what later actions depend on after a rename or mkdir did not
+	 * run: every action on either name of a rename (the plan already uses
+	 * the new name, which does not exist yet), and everything inside such
+	 * a folder.
+	 */
 	private block(action: PlanAction): void {
-		if (action.type === "rename" && action.kind === "folder") {
-			this.blocked[action.side].push(pathKey(action.from), pathKey(action.to));
+		if (action.type === "rename") {
+			this.renameKeys.add(pathKey(action.from)).add(pathKey(action.to));
+			if (action.kind === "folder") {
+				this.blocked[action.side].push(
+					pathKey(action.from),
+					pathKey(action.to),
+				);
+			}
 		} else if (action.type === "mkdir") {
 			this.blocked[action.side].push(pathKey(action.path));
 		}
@@ -498,6 +541,7 @@ class Executor {
 		if (action.type === "forget" && this.unfinished.has(keys[0] as string)) {
 			return true;
 		}
+		if (keys.some((key) => this.renameKeys.has(key))) return true;
 		return sides.some((side) =>
 			this.blocked[side].some((prefix) =>
 				keys.some((key) => key.startsWith(`${prefix}/`)),

@@ -298,6 +298,90 @@ describe("executePlan", () => {
 		expect((await engine.sync()).plan).toEqual([]);
 	});
 
+	it("skips everything on a file's names when its rename fails", async () => {
+		const { local, remote, state, engine } = await synced();
+		await local.rename("a.md", "A.md");
+		remote.failNext("rename", new OtherBackendError("locked"));
+
+		const { execution } = await engine.sync();
+
+		expect(
+			execution?.failed.map((f) => `${f.reason} ${types([f.action])[0]}`),
+		).toEqual([
+			"error rename remote A.md",
+			"dependency link A.md",
+			"dependency forget a.md",
+		]);
+		expect(state.get("a.md")).toBeDefined();
+		expect(state.get("A.md")).toBeUndefined();
+
+		const retry = await engine.sync();
+		expect(retry.execution?.failed).toEqual([]);
+		expect(retry.execution?.completed.delete).toBe(0);
+		expect(await contents(remote)).toMatchObject({ "A.md": "A" });
+		expect(await contents(local)).toMatchObject({ "A.md": "A" });
+		expect(local.trash).toEqual([]);
+		expect(remote.trash).toEqual([]);
+		expect((await engine.sync()).plan).toEqual([]);
+	});
+
+	it("never deletes on a name that has a second state record", async () => {
+		const { local, remote, state, engine } = await synced();
+		const record = state.get("a.md");
+		if (record) await state.set("A.md", record);
+		await local.delete("a.md");
+
+		const { execution } = await engine.sync();
+
+		expect(execution?.completed.delete).toBe(0);
+		expect(execution?.failed.map((f) => f.action.type)).toContain("delete");
+		expect(remote.trash).toEqual([]);
+		expect((await contents(remote))["a.md"]).toBe("A");
+	});
+
+	it("does not record an upload whose source changed meanwhile", async () => {
+		const { local, remote, state } = await synced();
+		// The vault reports ms but only promises 2 s precision.
+		const vault: Backend = {
+			mtimePrecisionMs: 2000,
+			list: (p) => local.list(p),
+			listAll: () => local.listAll?.() ?? Promise.resolve([]),
+			stat: (p) => local.stat(p),
+			read: (p) => local.read(p),
+			write: (p, d, o) => local.write(p, d, o),
+			mkdir: (p) => local.mkdir(p),
+			rename: (f, t, o) => local.rename(f, t, o),
+			delete: (p, o) => local.delete(p, o),
+			checkConnection: () => local.checkConnection(),
+		};
+		const engine = new SyncEngine({ local: vault, remote, state });
+		const listed = await put(local, "a.md", "A2");
+		const before = state.get("a.md");
+		const read = local.read.bind(local);
+		local.read = async (path) => {
+			const data = await read(path);
+			// A same-size edit within the precision window, during upload.
+			await local.write(path, bytes("A3"), { mtime: listed.mtime + 500 });
+			return data;
+		};
+
+		const { execution } = await engine.sync();
+
+		expect(execution?.failed).toEqual([
+			expect.objectContaining({
+				reason: "changed",
+				action: expect.objectContaining({ type: "upload", path: "a.md" }),
+			}),
+		]);
+		expect(state.get("a.md")).toEqual(before);
+		local.read = read;
+		const next = await engine.sync();
+		expect(next.execution?.pendingConflicts.map((c) => c.path)).toEqual([
+			"a.md",
+		]);
+		expect((await contents(local))["a.md"]).toBe("A3");
+	});
+
 	it("keeps the old record when the transfer under a new name fails", async () => {
 		const { local, remote, state, engine } = await synced();
 		await local.rename("a.md", "A.md");
