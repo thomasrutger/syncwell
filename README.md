@@ -66,7 +66,7 @@ Then restart Obsidian and enable Syncwell under Settings → Community plugins.
 Limitations:
 
 - Files larger than 1 GB cannot be uploaded to kDrive yet (chunked uploads are not implemented). Uploads and downloads hold the whole file in memory, which can fail on mobile devices well below that limit.
-- kDrive treats names that differ only in case as the same, so Syncwell refuses to create such a name next to an existing one.
+- kDrive treats names that differ only in case as the same, so Syncwell never creates such a name next to an existing one; it renames the extra name to a conflict copy instead (see [How it works](#how-it-works)).
 - When kDrive provides an ETag for the file, overwrites are guarded server-side (`If-Match`), so a remote edit made during a sync is not overwritten; otherwise they are only checked right before the upload. If the file is renamed, moved or deleted remotely during the upload, the write fails as a conflict and the next sync re-plans it. Renames and deletes are only checked right before they are sent; a remote edit in that short window is moved or deleted with the file. Remote deletes go to the kDrive trash and overwrites keep a version, so both can be recovered.
 
 ## How it works
@@ -86,6 +86,8 @@ Syncwell keeps a small local record of the state of every file after each succes
 When in doubt, Syncwell keeps data rather than deleting it.
 
 Deletes always go to a trash, never permanently: locally to the system trash or the vault's `.trash` folder, following Obsidian's "Deleted files" setting (`.trash` also when that setting says to delete permanently), and remotely to the backend's trash (the kDrive trash). A file edited on one side and deleted on the other is restored, and a file that changes between listing and deleting is left alone until the next sync. A folder is only deleted when it is empty, so files added to it on the other side are kept. If either side cannot be listed completely, the sync stops before planning, so a missing listing never deletes anything.
+
+On a conflict Syncwell keeps both versions. If both files turn out to have identical content, they are simply linked. Otherwise the remote version keeps the original name and the local version is saved on both sides as `note.conflict-<device>-<YYYY-MM-DD>.md`, using the device name from the settings (`-2`, `-3`, ... is added if that name is taken, ignoring case, and long names are shortened to fit 255 bytes). The conflict copy is written before the original is replaced; if a sync is interrupted, the next one reuses the copy it already wrote instead of adding another. A file that clashes with a folder of the same name, or a name that differs only in case from one on the other side (kDrive cannot hold both), is renamed the same way and then synced.
 
 Progress is recorded file by file, so an interrupted sync simply continues next time; files that failed to sync are retried on the next sync, and only one sync runs at a time.
 
