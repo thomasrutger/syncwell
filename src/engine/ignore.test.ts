@@ -4,6 +4,7 @@ import {
 	defaultIgnorePatterns,
 	validatePattern,
 } from "./ignore";
+import { stateFilePaths } from "./state";
 
 function matcher(userPatterns: string[] | string, syncConfigDir = true) {
 	return createIgnoreMatcher({ userPatterns, syncConfigDir });
@@ -83,6 +84,33 @@ describe("glob patterns", () => {
 		expect(m.isIgnored("starx")).toBe(false);
 	});
 
+	it("treats ** inside a name as *", () => {
+		const m = matcher(["a**b"]);
+		expect(m.isIgnored("axxb")).toBe(true);
+		expect(m.isIgnored("ax/xb")).toBe(false);
+	});
+
+	it("matches emoji as one character", () => {
+		const m = matcher(["?.md", "[😀-😂]x"]);
+		expect(m.isIgnored("😀.md")).toBe(true);
+		expect(m.isIgnored("😁x")).toBe(true);
+		expect(m.isIgnored("😃x")).toBe(false);
+		expect(m.isIgnored("\ud83dx")).toBe(false);
+	});
+
+	it("matches pathological patterns quickly", () => {
+		const m = matcher([
+			"*-*-*-*-*.tmp",
+			"*a*a*a*a*a*a*a*a*a*b",
+			"**/a/**/a/**/a/**/a/**/b",
+		]);
+		const start = Date.now();
+		expect(m.isIgnored(`${"a-".repeat(120)}.md`)).toBe(false);
+		expect(m.isIgnored("a".repeat(60))).toBe(false);
+		expect(m.isIgnored(Array(60).fill("a").join("/"))).toBe(false);
+		expect(Date.now() - start).toBeLessThan(200);
+	});
+
 	it("never ignores the root", () => {
 		expect(matcher(["**"]).isIgnored("", "folder")).toBe(false);
 	});
@@ -160,6 +188,18 @@ describe("safety rules", () => {
 		expect(m.isIgnored(`${plugin}/cache`, "folder")).toBe(true);
 		expect(m.isIgnored(`${plugin}/cache/x.bin`)).toBe(true);
 		expect(m.isIgnored(".OBSIDIAN/Plugins/SyncWell/data.json")).toBe(true);
+	});
+
+	it("ignores Syncwell's data in any top-level config folder", () => {
+		const m = createIgnoreMatcher();
+		for (const dir of [".obsidian-mobile", "Other"]) {
+			expect(m.isIgnored(`${dir}/plugins/syncwell/data.json`)).toBe(true);
+			expect(m.isIgnored(`${dir}/plugins/syncwell/main.js`)).toBe(false);
+		}
+		for (const path of stateFilePaths(".obsidian-mobile/plugins/syncwell")) {
+			expect(m.isIgnored(path)).toBe(true);
+		}
+		expect(m.isIgnored("a/b/plugins/syncwell/data.json")).toBe(false);
 	});
 
 	it("allows Syncwell's release files when the config folder syncs", () => {
