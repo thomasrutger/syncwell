@@ -125,6 +125,22 @@ describe("checkSafety", () => {
 		]);
 	});
 
+	it("applies the percentage only from minFilesForPercent affected files", () => {
+		const v = vault(20);
+		// 4 of 20 = 20%, but fewer than the default minimum of 5 files.
+		expect(check(v.local.slice(4), v.remote, v.state).result.ok).toBe(true);
+		const five = check(v.local.slice(5), v.remote, v.state).result;
+		expect(!five.ok && five.reasons[0]).toMatchObject({
+			count: 5,
+			maxFiles: 0,
+			maxPercent: 10,
+		});
+		const strict = { minFilesForPercent: 0 };
+		expect(check(v.local.slice(3), v.remote, v.state, strict).result.ok).toBe(
+			false,
+		);
+	});
+
 	it("reports both limits when both are exceeded", () => {
 		const v = vault(100);
 		const { result } = check(v.local.slice(20), v.remote, v.state);

@@ -7,7 +7,8 @@
  *
  * - the plan deletes (to the trash, on either side) or overwrites existing
  *   files more than {@link SafetySettings.maxFiles} times, or for more than
- *   {@link SafetySettings.maxPercent} percent of the synced files; or
+ *   {@link SafetySettings.maxPercent} percent of the synced files (once at
+ *   least {@link SafetySettings.minFilesForPercent} files are affected); or
  * - one side appears empty (or nearly) while the other side and the state
  *   are not, which usually means a wrong folder, an unmounted drive or a
  *   wiped vault rather than an intended mass deletion.
@@ -34,15 +35,21 @@ export interface SafetySettings {
 	 * deleted or overwritten; `0` disables this limit.
 	 */
 	maxPercent: number;
+	/**
+	 * Apply {@link maxPercent} only when at least this many files would be
+	 * deleted or overwritten, so a few changes in a small vault don't trip.
+	 */
+	minFilesForPercent: number;
 	/** Trip when one side appears empty while the other and the state are not. */
 	checkEmptySide: boolean;
 }
 
-/** Defaults: on, 10 files or 10%, empty-side check on. */
+/** Defaults: on, 10 files or 10% (of at least 5 files), empty-side check on. */
 export const DEFAULT_SAFETY_SETTINGS: Readonly<SafetySettings> = Object.freeze({
 	enabled: true,
 	maxFiles: 10,
 	maxPercent: 10,
+	minFilesForPercent: 5,
 	checkEmptySide: true,
 });
 
@@ -124,6 +131,7 @@ export function checkSafety(
 	const overPercent =
 		settings.maxPercent > 0 &&
 		count > 0 &&
+		count >= settings.minFilesForPercent &&
 		count * 100 > settings.maxPercent * total;
 	if (overFiles || overPercent) {
 		const deletions = affected.filter((a) => a.change === "delete").length;
