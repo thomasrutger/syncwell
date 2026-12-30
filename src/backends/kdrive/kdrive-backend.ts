@@ -296,8 +296,16 @@ export class KDriveBackend implements Backend {
 					},
 			data,
 		);
-		if (!uploaded.hash) {
+		if (!uploaded.hash || (guarded && uploaded.parent_id === undefined)) {
 			uploaded = await client.getFile(uploaded.id);
+		}
+		// An upload by id follows the file: if it was renamed, moved or
+		// trashed after the check, the content did not land at `path`.
+		if (guarded && !isAt(uploaded, located.parentId, name)) {
+			resolver.invalidate(drivePath);
+			throw new ConflictError(
+				`"${path}" was moved, renamed or deleted on kDrive during the upload.`,
+			);
 		}
 		resolver.remember(drivePath, { id: uploaded.id, kind: "file" });
 		return toEntry(path, uploaded);
@@ -506,6 +514,15 @@ export class KDriveBackend implements Backend {
 function ambiguous(path: string): ConflictError {
 	return new ConflictError(
 		`Several items on kDrive are named "${path}" (differing only in Unicode normalisation).`,
+	);
+}
+
+/** Whether `file` is a live item named `name` in folder `parentId`. */
+function isAt(file: KDriveFile, parentId: number, name: string): boolean {
+	return (
+		!isTrashed(file) &&
+		file.name.normalize("NFC") === name &&
+		(file.parent_id === undefined || file.parent_id === parentId)
 	);
 }
 

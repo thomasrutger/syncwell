@@ -221,7 +221,9 @@ export class FakeKDrive {
 			if (q.has("file_name") || q.has("directory_id") || q.has("conflict")) {
 				return error(400, "validation_failed");
 			}
-			const node = this.live(Number(q.get("file_id")));
+			// Like kDrive (presumably), an upload by id follows the file even
+			// into the trash; the backend must detect that.
+			const node = this.nodes.get(Number(q.get("file_id")));
 			if (node?.type !== "file") {
 				return error(404, "object_not_found");
 			}
@@ -282,6 +284,19 @@ export class FakeKDrive {
 		node.parent = parentId;
 		node.name = name;
 		return ok({ cancel_id: "c", valid_until: 0 });
+	}
+
+	/** Renames, moves or trashes an item as another client would. */
+	move(
+		id: number,
+		change: { name?: string; parent?: number; trash?: boolean },
+	) {
+		const node = this.nodes.get(id);
+		if (node) {
+			node.name = change.name ?? node.name;
+			node.parent = change.parent ?? node.parent;
+			node.trashed = change.trash ?? node.trashed;
+		}
 	}
 
 	/** Changes a file's content as another client would. */
@@ -364,7 +379,11 @@ export class FakeKDrive {
 			id: node.id,
 			name: node.name,
 			type: node.type,
-			status: "ok",
+			status: node.trashed
+				? "trashed"
+				: this.live(node.id)
+					? "ok"
+					: "trash_inherited",
 			last_modified_at: node.lastModifiedAt,
 			parent_id: node.parent,
 		};

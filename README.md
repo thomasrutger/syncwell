@@ -65,7 +65,7 @@ Limitations:
 
 - Files larger than 1 GB cannot be uploaded to kDrive yet (chunked uploads are not implemented). Uploads and downloads hold the whole file in memory, which can fail on mobile devices well below that limit.
 - kDrive treats names that differ only in case as the same, so Syncwell refuses to create such a name next to an existing one.
-- Overwrites are guarded server-side (`If-Match` on the file's ETag), so a remote edit made during a sync is not overwritten. Renames and deletes are only checked right before they are sent; a remote edit in that short window is moved or deleted with the file. Remote deletes go to the kDrive trash and overwrites keep a version, so both can be recovered.
+- When kDrive provides an ETag for the file, overwrites are guarded server-side (`If-Match`), so a remote edit made during a sync is not overwritten; otherwise they are only checked right before the upload. If the file is renamed, moved or deleted remotely during the upload, the write fails as a conflict and the next sync re-plans it. Renames and deletes are only checked right before they are sent; a remote edit in that short window is moved or deleted with the file. Remote deletes go to the kDrive trash and overwrites keep a version, so both can be recovered.
 
 ## How it works
 

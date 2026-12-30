@@ -459,6 +459,37 @@ describe("KDriveBackend mutations", () => {
 		expect(new TextDecoder().decode(await backend.read("a.md"))).toBe("theirs");
 	});
 
+	it.each([
+		["renamed", { name: "other.md" }],
+		["moved", { parent: "dir" }],
+		["trashed", { trash: true }],
+	] as const)(
+		"rejects an overwrite when the file is %s before the upload",
+		async (_, change) => {
+			const { backend, drive } = fakeBackend();
+			const dir = await backend.mkdir("dir");
+			const entry = await backend.write("a.md", bytes("x"), { mtime: MTIME });
+			const request = drive.request;
+			const racing = new KDriveBackend(
+				new KDriveConnection(fakeConfig, async (req) => {
+					if (req.url.includes("/upload?")) {
+						drive.move(Number(entry.id), {
+							name: "name" in change ? change.name : undefined,
+							parent: "parent" in change ? Number(dir.id) : undefined,
+							trash: "trash" in change,
+						});
+					}
+					return request(req);
+				}),
+			);
+			await expect(
+				racing.write("a.md", bytes("y"), { mtime: MTIME, expected: entry }),
+			).rejects.toBeInstanceOf(ConflictError);
+			expect(await racing.stat("a.md")).toBeNull();
+			await expect(racing.read("a.md")).rejects.toBeInstanceOf(NotFoundError);
+		},
+	);
+
 	it("overwrites by name when kDrive reports no ETag", async () => {
 		const { backend, drive } = fakeBackend({ withoutEtag: true });
 		const entry = await backend.write("a.md", bytes("x"), { mtime: MTIME });
