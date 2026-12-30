@@ -123,6 +123,21 @@ export class PathResolver {
 		}
 	}
 
+	/**
+	 * Replaces the cached subtree below the folder at `rootPath` with
+	 * `files`, which maps drive-relative paths below it to files.
+	 */
+	replaceSubtree(rootPath: string, files: Map<string, ResolvedFile>): void {
+		const root = this.cache.get(rootPath);
+		this.invalidate(rootPath);
+		if (root) {
+			this.cache.set(rootPath, root);
+		}
+		for (const [path, file] of files) {
+			this.cache.set(path, file);
+		}
+	}
+
 	/** Forgets everything except the drive root. */
 	clear(): void {
 		const root = this.cache.get("");
@@ -159,9 +174,15 @@ export class PathResolver {
 		return names;
 	}
 
-	/** Replaces the cached children of a folder with a fresh listing. */
-	private async relist(parentPath: string, parentId: number): Promise<void> {
-		const children = await this.client.listChildren(parentId);
+	/**
+	 * Lists the folder `parentId` at `parentPath`, replaces its cached
+	 * children with the result and returns the (non-trashed) children.
+	 */
+	async relist(parentPath: string, parentId: number): Promise<KDriveFile[]> {
+		const children = (await this.client.listChildren(parentId)).filter(
+			(child) =>
+				child.status !== "trashed" && child.status !== "trash_inherited",
+		);
 		const fresh = new Map<string, ResolvedFile>();
 		const ambiguous = new Set<string>();
 		for (const child of children) {
@@ -196,5 +217,6 @@ export class PathResolver {
 				this.cache.set(path, file);
 			}
 		}
+		return children;
 	}
 }

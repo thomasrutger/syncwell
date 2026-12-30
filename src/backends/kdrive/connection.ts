@@ -1,5 +1,9 @@
 import { NotFoundError, normalisePath } from "../backend";
-import { KDriveClient, type RequestFn } from "./client";
+import {
+	KDriveClient,
+	type KDriveClientOptions,
+	type RequestFn,
+} from "./client";
 import { type KDriveConfig, normaliseConfig } from "./config";
 import { PathResolver, type ResolvedFile } from "./resolver";
 
@@ -11,9 +15,7 @@ export interface CheckConnectionOptions {
 /**
  * Foundation of the kDrive backend: validated config, API client and path
  * resolution relative to the configured remote folder.
- *
- * TODO(#17, #18): implement the {@link Backend} operations (list, stat, read,
- * write, mkdir, rename, delete) on top of this.
+ * `KDriveBackend` implements the backend operations on top of this.
  */
 export class KDriveConnection {
 	readonly config: KDriveConfig;
@@ -24,12 +26,17 @@ export class KDriveConnection {
 	 * @param request HTTP function; pass `obsidianRequest` in the plugin and a
 	 *   fake in tests.
 	 */
-	constructor(config: KDriveConfig, request: RequestFn) {
+	constructor(
+		config: KDriveConfig,
+		request: RequestFn,
+		clientOptions?: KDriveClientOptions,
+	) {
 		this.config = normaliseConfig(config);
 		this.client = new KDriveClient(
 			this.config.driveId,
 			this.config.token,
 			request,
+			clientOptions,
 		);
 		this.resolver = new PathResolver(this.client);
 	}

@@ -1,0 +1,457 @@
+import { describe, expect, it } from "vitest";
+import {
+	ConflictError,
+	listTree,
+	NotFoundError,
+	RateLimitError,
+} from "../backend";
+import type { HttpRequest, HttpResponse, KDriveFile } from "./client";
+import { KDriveClient } from "./client";
+import { KDriveConnection } from "./connection";
+import { KDriveBackend, KDriveBusyError, toEntry } from "./kdrive-backend";
+
+const json = (status: number, body: unknown, headers = {}): HttpResponse => ({
+	status,
+	headers,
+	text: JSON.stringify(body),
+});
+const ok = (data: unknown, extra = {}) =>
+	json(200, { result: "success", data, ...extra });
+const notFound = () => json(404, { result: "error", error: { code: "x" } });
+
+type Tree = Record<number, KDriveFile[]>;
+
+const file = (id: number, name: string, extra = {}): KDriveFile => ({
+	id,
+	name,
+	type: "file",
+	size: id * 10,
+	last_modified_at: 1_700_000_000 + id,
+	hash: `xxh3:${id}`,
+	...extra,
+});
+const dir = (id: number, name: string): KDriveFile => ({
+	id,
+	name,
+	type: "dir",
+	last_modified_at: 1_700_000_000,
+});
+
+/** Drive root 1 → Private (5) → notes (11) = the vault. */
+const sampleTree = (): Tree => ({
+	1: [dir(5, "Private")],
+	5: [dir(11, "notes")],
+	11: [file(20, "Note.md"), dir(21, "sub"), file(22, "b.md")],
+	21: [dir(30, "deep"), file(31, "c.md")],
+	30: [file(40, "d.md")],
+});
+
+interface FakeOptions {
+	/** Reject depth=unlimited with HTTP 400. */
+	noDepth?: boolean;
+	/** Omit `parent_id` of these ids in depth=unlimited listings. */
+	orphans?: number[];
+	/** Called before serving a listing of `dirId`; may mutate the tree. */
+	beforeList?: (dirId: number) => void;
+}
+
+function fakeDrive(tree: Tree, options: FakeOptions = {}) {
+	const requests: HttpRequest[] = [];
+	const withParents = (parent: number) =>
+		(tree[parent] ?? []).map((f) => ({ ...f, parent_id: parent }));
+	const descendants = (parent: number): KDriveFile[] =>
+		withParents(parent).flatMap((f) =>
+			f.type === "dir" ? [f, ...descendants(f.id)] : [f],
+		);
+	const page = (items: KDriveFile[], url: URL) => {
+		const start = Number(url.searchParams.get("cursor") ?? 0);
+		const more = start + 2 < items.length;
+		return ok(items.slice(start, start + 2), {
+			has_more: more,
+			cursor: more ? String(start + 2) : null,
+		});
+	};
+	const request = async (req: HttpRequest) => {
+		requests.push(req);
+		const url = new URL(req.url);
+		let m = url.pathname.match(/^\/3\/drive\/42\/files\/(\d+)\/files$/);
+		if (m) {
+			const id = Number(m[1]);
+			options.beforeList?.(id);
+			if (tree[id] === undefined) {
+				return notFound();
+			}
+			if (url.searchParams.get("depth") === "unlimited") {
+				return options.noDepth || id === 1
+					? json(400, { result: "error", error: { code: "validation_failed" } })
+					: page(
+							descendants(id).map((f) =>
+								options.orphans?.includes(f.id)
+									? { ...f, parent_id: undefined }
+									: f,
+							),
+							url,
+						);
+			}
+			return page(withParents(id), url);
+		}
+		m = url.pathname.match(/^\/3\/drive\/42\/files\/(\d+)$/);
+		if (m) {
+			const id = Number(m[1]);
+			const found =
+				id === 1
+					? dir(1, "")
+					: Object.values(tree)
+							.flat()
+							.find((f) => f.id === id);
+			return found ? ok(found) : notFound();
+		}
+		return notFound();
+	};
+	return { requests, request, tree };
+}
+
+const config = {
+	driveId: "42",
+	token: "secret",
+	remoteFolder: "/Private/notes",
+};
+
+function setup(
+	tree = sampleTree(),
+	remoteFolder = config.remoteFolder,
+	options: FakeOptions = {},
+) {
+	const drive = fakeDrive(tree, options);
+	const backend = new KDriveBackend(
+		new KDriveConnection({ ...config, remoteFolder }, drive.request),
+	);
+	return { drive, backend };
+}
+
+describe("toEntry", () => {
+	it("maps file metadata", () => {
+		expect(toEntry("a/Note.md", file(20, "Note.md"))).toEqual({
+			path: "a/Note.md",
+			kind: "file",
+			size: 200,
+			mtime: 1_700_000_020_000,
+			id: "20",
+			revision: "xxh3:20",
+			hash: "xxh3:20",
+		});
+	});
+
+	it("omits the revision without a hash and folder sizes", () => {
+		const entry = toEntry("x", file(3, "x", { hash: null }));
+		expect(entry.revision).toBeUndefined();
+		expect(entry.hash).toBeUndefined();
+		expect(toEntry("d", { ...dir(4, "d"), size: 99 })).toEqual({
+			path: "d",
+			kind: "folder",
+			size: 0,
+			mtime: 1_700_000_000_000,
+			id: "4",
+		});
+	});
+});
+
+describe("KDriveBackend", () => {
+	it("reports second precision", () => {
+		expect(setup().backend.mtimePrecisionMs).toBe(1000);
+	});
+
+	it("lists direct children across pages and requests the hash", async () => {
+		const { backend, drive } = setup();
+		const entries = await backend.list("");
+		expect(entries.map((e) => [e.path, e.kind])).toEqual([
+			["Note.md", "file"],
+			["sub", "folder"],
+			["b.md", "file"],
+		]);
+		const listing = drive.requests.filter((r) => r.url.includes("/11/files"));
+		expect(listing).toHaveLength(2);
+		expect(new URL(listing[0]?.url ?? "").searchParams.get("with")).toBe(
+			"hash",
+		);
+		expect((await backend.list("sub/deep")).map((e) => e.path)).toEqual([
+			"sub/deep/d.md",
+		]);
+	});
+
+	it("rejects listing a missing folder or a file", async () => {
+		const { backend } = setup();
+		await expect(backend.list("nope")).rejects.toBeInstanceOf(NotFoundError);
+		await expect(backend.list("Note.md")).rejects.toBeInstanceOf(NotFoundError);
+	});
+
+	const allPaths = [
+		"Note.md",
+		"b.md",
+		"sub",
+		"sub/c.md",
+		"sub/deep",
+		"sub/deep/d.md",
+	];
+
+	it("lists the whole tree in one paginated depth=unlimited listing", async () => {
+		const { backend, drive } = setup();
+		await backend.stat("");
+		const before = drive.requests.length;
+		const entries = await listTree(backend);
+		const urls = drive.requests.slice(before).map((r) => new URL(r.url));
+		expect(urls.map((u) => u.pathname)).toEqual(
+			Array(3).fill("/3/drive/42/files/11/files"),
+		);
+		expect(urls[0]?.searchParams.get("depth")).toBe("unlimited");
+		expect(entries.map((e) => e.path).sort()).toEqual(allPaths);
+		expect(entries.find((e) => e.path === "sub/deep/d.md")).toMatchObject({
+			id: "40",
+			size: 400,
+		});
+	});
+
+	it("walks folder by folder when the server rejects depth", async () => {
+		const { backend } = setup(sampleTree(), config.remoteFolder, {
+			noDepth: true,
+		});
+		expect((await backend.listAll()).map((e) => e.path).sort()).toEqual(
+			allPaths,
+		);
+	});
+
+	it("walks from the drive root without depth", async () => {
+		const { backend, drive } = setup(sampleTree(), "/");
+		const entries = await backend.listAll();
+		expect(entries.map((e) => e.path)).toContain("Private/notes/sub/deep/d.md");
+		expect(drive.requests.some((r) => r.url.includes("depth"))).toBe(false);
+	});
+
+	it("skips a subfolder deleted during the walk", async () => {
+		const tree = sampleTree();
+		const { backend } = setup(tree, config.remoteFolder, {
+			noDepth: true,
+			beforeList: (id) => {
+				if (id === 21) {
+					delete tree[21];
+				}
+			},
+		});
+		expect((await backend.listAll()).map((e) => e.path).sort()).toEqual([
+			"Note.md",
+			"b.md",
+			"sub",
+		]);
+	});
+
+	it.each([{ noDepth: false }, { noDepth: true }])(
+		"ignores trashed items (%o)",
+		async (options) => {
+			const tree = sampleTree();
+			tree[11]?.push(file(70, "gone.md", { status: "trashed" }));
+			tree[21]?.push(file(71, "gone2.md", { status: "trash_inherited" }));
+			const { backend } = setup(tree, config.remoteFolder, options);
+			expect((await backend.listAll()).map((e) => e.path).sort()).toEqual(
+				allPaths,
+			);
+			expect(await backend.stat("gone.md")).toBeNull();
+		},
+	);
+
+	it.each([
+		{ noDepth: false, status: "uploading" },
+		{ noDepth: true, status: "uploading" },
+		{ noDepth: false, status: "something_new" },
+		{ noDepth: true, status: "something_new" },
+	])(
+		"rejects as retryable when an item is busy (%o)",
+		async ({ noDepth, status }) => {
+			const tree = sampleTree();
+			tree[30]?.push(file(70, "partial.md", { status }));
+			const { backend } = setup(tree, config.remoteFolder, { noDepth });
+			await expect(backend.listAll()).rejects.toBeInstanceOf(KDriveBusyError);
+			await expect(backend.list("sub/deep")).rejects.toBeInstanceOf(
+				KDriveBusyError,
+			);
+			const error = await backend.stat("sub/deep/partial.md").catch((e) => e);
+			expect(error).toBeInstanceOf(KDriveBusyError);
+			expect(error.code).toBe("network");
+		},
+	);
+
+	it.each([{ noDepth: false }, { noDepth: true }])(
+		"rejects when a folder with children has an unknown status (%o)",
+		async (options) => {
+			const tree = sampleTree();
+			tree[11] = [
+				file(20, "Note.md"),
+				{ ...dir(21, "sub"), status: "moving" },
+				file(22, "b.md"),
+			];
+			const { backend } = setup(tree, config.remoteFolder, options);
+			await expect(backend.listAll()).rejects.toBeInstanceOf(KDriveBusyError);
+			await expect(backend.stat("sub")).rejects.toBeInstanceOf(KDriveBusyError);
+		},
+	);
+
+	it.each([[[31]], [[20, 21, 22, 30, 31, 40]]])(
+		"falls back to the walk when depth items are orphaned (%o)",
+		async (orphans) => {
+			const { backend, drive } = setup(sampleTree(), config.remoteFolder, {
+				orphans,
+			});
+			expect((await backend.listAll()).map((e) => e.path).sort()).toEqual(
+				allPaths,
+			);
+			expect(drive.requests.some((r) => r.url.includes("/30/files"))).toBe(
+				true,
+			);
+		},
+	);
+
+	it("reuses the path cache filled by listAll", async () => {
+		const { backend, drive } = setup();
+		await backend.listAll();
+		const before = drive.requests.length;
+		await backend.list("sub/deep");
+		expect(
+			drive.requests.slice(before).map((r) => new URL(r.url).pathname),
+		).toEqual(["/3/drive/42/files/30/files"]);
+	});
+
+	it("stats files, folders and the root", async () => {
+		const { backend } = setup();
+		expect(await backend.stat("sub/c.md")).toMatchObject({
+			path: "sub/c.md",
+			kind: "file",
+			size: 310,
+			revision: "xxh3:31",
+		});
+		expect(await backend.stat("sub")).toMatchObject({
+			kind: "folder",
+			id: "21",
+		});
+		expect(await backend.stat("")).toMatchObject({
+			path: "",
+			kind: "folder",
+			id: "11",
+		});
+	});
+
+	it("stats the drive root when the remote folder is the root", async () => {
+		const { backend } = setup(sampleTree(), "/");
+		expect(await backend.stat("")).toMatchObject({ path: "", id: "1" });
+		expect((await backend.list("")).map((e) => e.path)).toEqual(["Private"]);
+	});
+
+	it("returns null for missing paths", async () => {
+		const { backend } = setup();
+		expect(await backend.stat("missing.md")).toBeNull();
+		expect(await backend.stat("missing/x.md")).toBeNull();
+		expect(await backend.stat("Note.md/x")).toBeNull();
+	});
+
+	it("sees remote changes and ignores trashed items", async () => {
+		const { backend, drive } = setup();
+		expect(await backend.stat("b.md")).not.toBeNull();
+		drive.tree[11] = [
+			file(20, "Note.md", { size: 5, hash: "xxh3:new" }),
+			file(22, "b.md", { status: "trashed" }),
+		];
+		expect(await backend.stat("b.md")).toBeNull();
+		expect(await backend.stat("Note.md")).toMatchObject({
+			size: 5,
+			revision: "xxh3:new",
+		});
+	});
+
+	it("re-resolves a folder whose cached id went stale", async () => {
+		const { backend, drive } = setup();
+		await backend.list("sub");
+		// "sub" was replaced remotely by a new folder with another id.
+		delete drive.tree[21];
+		drive.tree[11] = [dir(50, "sub")];
+		drive.tree[50] = [file(51, "new.md")];
+		expect((await backend.list("sub")).map((e) => e.id)).toEqual(["51"]);
+		expect(await backend.stat("sub/c.md")).toBeNull();
+	});
+
+	it("rejects names that collide after NFC normalisation", async () => {
+		const tree = sampleTree();
+		tree[11] = [file(60, "caf\u00e9.md"), file(61, "cafe\u0301.md")];
+		const { backend } = setup(tree);
+		await expect(backend.list("")).rejects.toBeInstanceOf(ConflictError);
+		await expect(backend.stat("caf\u00e9.md")).rejects.toBeInstanceOf(
+			ConflictError,
+		);
+	});
+
+	it("does not implement writes yet", async () => {
+		await expect(setup().backend.read("Note.md")).rejects.toThrow(
+			/not implemented/,
+		);
+	});
+});
+
+describe("KDriveClient rate limiting", () => {
+	const limited = (headers: Record<string, string> = {}) =>
+		json(429, { result: "error" }, headers);
+
+	it("retries after Retry-After, then succeeds", async () => {
+		const waits: number[] = [];
+		let calls = 0;
+		const client = new KDriveClient(
+			"42",
+			"secret",
+			async () => (++calls < 3 ? limited({ "Retry-After": "2" }) : ok("done")),
+			{ sleep: async (ms) => void waits.push(ms) },
+		);
+		await expect(client.call("GET", "/x")).resolves.toBe("done");
+		expect(waits).toEqual([2000, 2000]);
+	});
+
+	it("backs off exponentially without Retry-After and gives up", async () => {
+		const waits: number[] = [];
+		let calls = 0;
+		const client = new KDriveClient(
+			"42",
+			"secret",
+			async () => {
+				calls++;
+				return limited();
+			},
+			{ maxRetries: 3, sleep: async (ms) => void waits.push(ms) },
+		);
+		await expect(client.call("GET", "/x")).rejects.toBeInstanceOf(
+			RateLimitError,
+		);
+		expect(waits).toEqual([1000, 2000, 4000]);
+		expect(calls).toBe(4);
+	});
+
+	it("fails at once when Retry-After exceeds the maximum delay", async () => {
+		const waits: number[] = [];
+		const client = new KDriveClient(
+			"42",
+			"secret",
+			async () => limited({ "retry-after": "3600" }),
+			{ sleep: async (ms) => void waits.push(ms) },
+		);
+		const error = await client.call("GET", "/x").catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(RateLimitError);
+		expect((error as RateLimitError).retryAfterMs).toBe(3_600_000);
+		expect(waits).toEqual([]);
+	});
+});
+
+describe("KDriveClient pagination", () => {
+	it("rejects a repeated cursor instead of looping", async () => {
+		let calls = 0;
+		const client = new KDriveClient("42", "secret", async () => {
+			calls++;
+			return ok([{ id: calls }], { has_more: true, cursor: "same" });
+		});
+		await expect(client.listChildren(5)).rejects.toThrow(/same page cursor/);
+		expect(calls).toBe(2);
+	});
+});
