@@ -323,6 +323,60 @@ describe("VaultBackend", () => {
 		expect(await backend.stat("a.md")).toBeNull();
 	});
 
+	it("lists and operates on non-NFC names by their on-disk path", async () => {
+		const { adapter, backend } = setup("local");
+		const cafe = "cafe\u0301";
+		adapter.folder(cafe);
+		adapter.file(`${cafe}/re\u0301sume\u0301.md`, "abc", 1000);
+		const nfcFolder = cafe.normalize("NFC");
+		const nfcFile = `${nfcFolder}/${"re\u0301sume\u0301.md".normalize("NFC")}`;
+
+		expect((await listTree(backend)).map((e) => e.path)).toEqual([
+			nfcFolder,
+			nfcFile,
+		]);
+		expect(text(await backend.read(nfcFile))).toBe("abc");
+		await backend.write(nfcFile, bytes("new"), {
+			mtime: 2000,
+			expected: { size: 3, mtime: 1000 },
+		});
+		await backend.write(`${nfcFolder}/b.md`, bytes("b"), { mtime: 2000 });
+		expect(text(await adapter.readBinary(`${cafe}/b.md`))).toBe("b");
+		await backend.delete(nfcFolder);
+		expect(await backend.stat(nfcFolder)).toBeNull();
+		expect(text(await adapter.readBinary(`.trash/${cafe}/b.md`))).toBe("b");
+	});
+
+	it("reports listed entries it cannot stat instead of dropping them", async () => {
+		const { adapter, backend } = setup();
+		adapter.file("a.md", "abc");
+		adapter.stat = async () => null;
+		await expect(backend.list("")).rejects.toMatchObject({ code: "other" });
+	});
+
+	it("defaults to the system trash", async () => {
+		const adapter = new FakeAdapter();
+		adapter.file("a.md", "abc");
+		await new VaultBackend(adapter).delete("a.md");
+		expect(adapter.systemTrash).toEqual(["a.md"]);
+	});
+
+	it("restores the original name when a case-only rename fails", async () => {
+		const { adapter, backend } = setup();
+		adapter.file("note.md", "abc");
+		const rename = adapter.rename.bind(adapter);
+		adapter.rename = async (from, to) => {
+			if (to === "Note.md") {
+				throw new Error("busy");
+			}
+			await rename(from, to);
+		};
+		await expect(backend.rename("note.md", "Note.md")).rejects.toMatchObject({
+			code: "other",
+		});
+		expect([...adapter.nodes.keys()]).toEqual(["note.md"]);
+	});
+
 	it("wraps adapter errors in backend errors", async () => {
 		const { adapter, backend } = setup();
 		adapter.stat = async () => {

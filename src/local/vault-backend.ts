@@ -63,6 +63,12 @@ export interface VaultBackendOptions {
 export class VaultBackend implements Backend {
 	readonly mtimePrecisionMs: number;
 	private readonly trashOption: () => TrashOption | string | undefined;
+	/**
+	 * On-disk paths of listed entries whose names are not NFC (e.g. NFD names
+	 * created on macOS), keyed by normalised path, so normalisation-sensitive
+	 * file systems still find them.
+	 */
+	private readonly rawPaths = new Map<string, string>();
 
 	constructor(
 		private readonly adapter: VaultAdapter,
@@ -70,7 +76,7 @@ export class VaultBackend implements Backend {
 	) {
 		this.mtimePrecisionMs =
 			options.mtimePrecisionMs ?? DEFAULT_VAULT_MTIME_PRECISION_MS;
-		this.trashOption = options.trashOption ?? (() => undefined);
+		this.trashOption = options.trashOption ?? (() => "system");
 	}
 
 	/** Creates a backend for the vault of `app`, following its trash setting. */
@@ -97,17 +103,36 @@ export class VaultBackend implements Backend {
 			throw new NotFoundError(`Folder not found: ${folder}`);
 		}
 		const listed = await this.call(`list ${folder}`, () =>
-			this.adapter.list(adapterPath(folder)),
+			this.adapter.list(adapterPath(this.resolve(folder))),
 		);
 		const result: Entry[] = [];
+		const seen = new Set<string>();
 		for (const child of [...listed.folders, ...listed.files]) {
-			const path = normalisePath(child);
+			const raw = child.replace(/^\/+/, "");
+			const path = normalisePath(raw);
 			if (path === LOCAL_TRASH_FOLDER) {
 				continue;
 			}
-			const childEntry = await this.stat(path);
-			if (childEntry) {
-				result.push(childEntry);
+			if (seen.has(path)) {
+				throw new ConflictError(
+					`Several names normalise to the same path: ${path}`,
+				);
+			}
+			seen.add(path);
+			if (raw !== path) {
+				this.rawPaths.set(path, raw);
+			}
+			const stat = await this.call(`stat ${path}`, () =>
+				this.adapter.stat(raw),
+			);
+			if (stat) {
+				result.push(toEntry(path, stat));
+				continue;
+			}
+			// Omitting an entry would look like a local delete, so only skip
+			// it when it really disappeared since it was listed.
+			if (await this.call(`exists ${path}`, () => this.adapter.exists(raw))) {
+				throw new OtherBackendError(`Cannot stat listed entry: ${path}`);
 			}
 		}
 		return result;
@@ -117,7 +142,9 @@ export class VaultBackend implements Backend {
 		if (path === "") {
 			return { path, kind: "folder", size: 0, mtime: 0 };
 		}
-		const stat = await this.call(`stat ${path}`, () => this.adapter.stat(path));
+		const stat = await this.call(`stat ${path}`, () =>
+			this.adapter.stat(this.resolve(path)),
+		);
 		return stat ? toEntry(path, stat) : null;
 	}
 
@@ -126,7 +153,9 @@ export class VaultBackend implements Backend {
 		if (entry?.kind !== "file") {
 			throw new NotFoundError(`File not found: ${path}`);
 		}
-		return this.call(`read ${path}`, () => this.adapter.readBinary(path));
+		return this.call(`read ${path}`, () =>
+			this.adapter.readBinary(this.resolve(path)),
+		);
 	}
 
 	async write(
@@ -144,7 +173,9 @@ export class VaultBackend implements Backend {
 		}
 		checkExpected(path, current, options.expected);
 		await this.call(`write ${path}`, () =>
-			this.adapter.writeBinary(path, data, { mtime: options.mtime }),
+			this.adapter.writeBinary(this.resolve(path), data, {
+				mtime: options.mtime,
+			}),
 		);
 		return this.statOrFail(path);
 	}
@@ -159,7 +190,9 @@ export class VaultBackend implements Backend {
 			}
 			if (!entry) {
 				const folder = prefix;
-				await this.call(`mkdir ${folder}`, () => this.adapter.mkdir(folder));
+				await this.call(`mkdir ${folder}`, () =>
+					this.adapter.mkdir(this.resolve(folder)),
+				);
 			}
 		}
 		return this.statOrFail(path);
@@ -187,18 +220,37 @@ export class VaultBackend implements Backend {
 			// `from`, so only a case-sensitive match is a real conflict, and
 			// the rename goes through a temporary name.
 			if (
-				await this.call(`exists ${to}`, () => this.adapter.exists(to, true))
+				await this.call(`exists ${to}`, () =>
+					this.adapter.exists(this.resolve(to), true),
+				)
 			) {
 				throw new ConflictError(`Already exists: ${to}`);
 			}
 			const temp = `${to}.syncwell-${Date.now().toString(36)}.tmp`;
-			await this.call(`rename ${from}`, () => this.adapter.rename(from, temp));
-			await this.call(`rename ${from}`, () => this.adapter.rename(temp, to));
+			const rawFrom = this.resolve(from);
+			const rawTemp = this.resolve(temp);
+			await this.call(`rename ${from}`, () =>
+				this.adapter.rename(rawFrom, rawTemp),
+			);
+			try {
+				await this.call(`rename ${from}`, () =>
+					this.adapter.rename(rawTemp, this.resolve(to)),
+				);
+			} catch (error) {
+				await this.call(`restore ${from}`, () =>
+					this.adapter.rename(rawTemp, rawFrom),
+				);
+				throw error;
+			}
+			this.forget(from);
 		} else {
 			if (await this.stat(to)) {
 				throw new ConflictError(`Already exists: ${to}`);
 			}
-			await this.call(`rename ${from}`, () => this.adapter.rename(from, to));
+			await this.call(`rename ${from}`, () =>
+				this.adapter.rename(this.resolve(from), this.resolve(to)),
+			);
+			this.forget(from);
 		}
 		return this.statOrFail(to);
 	}
@@ -214,21 +266,46 @@ export class VaultBackend implements Backend {
 		}
 		if (this.trashOption() === "system") {
 			const trashed = await this.call(`delete ${path}`, () =>
-				this.adapter.trashSystem(path),
+				this.adapter.trashSystem(this.resolve(path)),
 			);
 			if (trashed) {
+				this.forget(path);
 				return;
 			}
 		}
 		// "local", "none" and a failed system trash all use the vault's
 		// `.trash` folder: Syncwell never deletes permanently.
-		await this.call(`delete ${path}`, () => this.adapter.trashLocal(path));
+		await this.call(`delete ${path}`, () =>
+			this.adapter.trashLocal(this.resolve(path)),
+		);
+		this.forget(path);
 	}
 
 	async checkConnection(): Promise<void> {
 		await this.call("list vault root", () =>
 			this.adapter.list(adapterPath("")),
 		);
+	}
+
+	/** Returns the on-disk path for a normalised path. */
+	private resolve(path: string): string {
+		const raw = this.rawPaths.get(path);
+		if (raw !== undefined || path === "") {
+			return raw ?? path;
+		}
+		const parent = parentPath(path);
+		return parent === ""
+			? path
+			: `${this.resolve(parent)}/${path.slice(parent.length + 1)}`;
+	}
+
+	/** Drops remembered on-disk paths at and below `path`. */
+	private forget(path: string): void {
+		for (const key of [...this.rawPaths.keys()]) {
+			if (key === path || key.startsWith(`${path}/`)) {
+				this.rawPaths.delete(key);
+			}
+		}
 	}
 
 	private async statOrFail(path: string): Promise<Entry> {
