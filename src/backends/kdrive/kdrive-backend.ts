@@ -2,6 +2,7 @@ import {
 	type Backend,
 	baseName,
 	ConflictError,
+	type DeleteOptions,
 	type Entry,
 	type Expected,
 	InvalidPathError,
@@ -387,13 +388,22 @@ export class KDriveBackend implements Backend {
 		return toEntry(to, await client.getFile(file.id));
 	}
 
-	async delete(path: string, options: PreconditionOptions = {}): Promise<void> {
+	async delete(path: string, options: DeleteOptions = {}): Promise<void> {
 		requireNotRoot(path, "delete");
 		const file = (await this.locate(path))?.file;
 		if (!file) {
 			return;
 		}
 		checkExpected(path, file, options.expected);
+		if (options.onlyIfEmpty && file.type === "dir") {
+			const children = await this.list(path).catch((error: unknown) => {
+				if (error instanceof NotFoundError) return [];
+				throw error;
+			});
+			if (children.length > 0) {
+				throw new ConflictError(`Folder "${path}" is not empty.`);
+			}
+		}
 		try {
 			await this.connection.client.trash(file.id);
 		} catch (error) {

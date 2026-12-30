@@ -3,6 +3,7 @@ import {
 	type Backend,
 	BackendError,
 	ConflictError,
+	type DeleteOptions,
 	type Entry,
 	type Expected,
 	matchesExpected,
@@ -273,7 +274,7 @@ export class VaultBackend implements Backend {
 		return this.statOrFail(to);
 	}
 
-	async delete(path: string, options: PreconditionOptions = {}): Promise<void> {
+	async delete(path: string, options: DeleteOptions = {}): Promise<void> {
 		const current = await this.stat(path);
 		if (!current) {
 			return;
@@ -281,6 +282,13 @@ export class VaultBackend implements Backend {
 		checkExpected(path, current, options.expected);
 		if (path === "") {
 			throw new ConflictError("Cannot delete the vault root");
+		}
+		if (
+			options.onlyIfEmpty &&
+			current.kind === "folder" &&
+			(await this.list(path)).length > 0
+		) {
+			throw new ConflictError(`Folder not empty: ${path}`);
 		}
 		if (this.trashOption() === "system") {
 			const trashed = await this.call(`delete ${path}`, () =>

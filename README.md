@@ -85,6 +85,8 @@ Syncwell keeps a small local record of the state of every file after each succes
 
 When in doubt, Syncwell keeps data rather than deleting it.
 
+Progress is recorded file by file, so an interrupted sync simply continues next time; files that failed to sync are retried on the next sync, and only one sync runs at a time.
+
 ## Architecture
 
 ```

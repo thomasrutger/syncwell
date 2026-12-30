@@ -3,6 +3,7 @@ import {
 	type Change,
 	type ChangesResult,
 	ConflictError,
+	type DeleteOptions,
 	type Entry,
 	type EntryKind,
 	InvalidPathError,
@@ -285,7 +286,7 @@ export class MemoryBackend implements Backend {
 		});
 	}
 
-	delete(path: string, options?: PreconditionOptions): Promise<void> {
+	delete(path: string, options?: DeleteOptions): Promise<void> {
 		return this.op("delete", () => {
 			this.checkPath(path);
 			if (path === "") {
@@ -300,6 +301,9 @@ export class MemoryBackend implements Backend {
 				!matchesExpected(this.entry(path), options.expected)
 			) {
 				throw new ConflictError(`Precondition failed: ${path}`);
+			}
+			if (options?.onlyIfEmpty && this.descendants(path).length > 0) {
+				throw new ConflictError(`Folder not empty: ${path}`);
 			}
 			const descendants = this.descendants(path).map((p) => {
 				const d = this.nodes.get(p) as Node;

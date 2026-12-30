@@ -378,6 +378,16 @@ export function runBackendContractTests(
 				expect(await listTree(b)).toEqual([]);
 			});
 
+			it("deletes a folder only if empty with onlyIfEmpty", async () => {
+				const b = await factory();
+				await b.mkdir("a/b");
+				await rejectsWith(b.delete("a", { onlyIfEmpty: true }), ConflictError);
+				expect(await b.stat("a/b")).not.toBeNull();
+				await b.delete("a/b", { onlyIfEmpty: true });
+				expect(await b.stat("a/b")).toBeNull();
+				expect(await b.stat("a")).not.toBeNull();
+			});
+
 			it("resolves when nothing exists", async () => {
 				const b = await factory();
 				await expect(b.delete("missing.md")).resolves.toBeUndefined();
