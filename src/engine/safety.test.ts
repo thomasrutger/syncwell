@@ -54,7 +54,7 @@ function check(
 		localMtimePrecisionMs: 1,
 		remoteMtimePrecisionMs: 1,
 	});
-	const context: SafetyContext = { local, remote, state: state.entries() };
+	const context: SafetyContext = { local, remote, stateFiles: state.size };
 	return {
 		plan,
 		result: checkSafety(plan, context, {
@@ -331,7 +331,7 @@ describe("checkSafety", () => {
 		const result = checkSafety(plan, {
 			local,
 			remote: v.remote,
-			state: v.state.entries(),
+			stateFiles: v.state.size,
 		});
 		expect(result.ok).toBe(false);
 	});

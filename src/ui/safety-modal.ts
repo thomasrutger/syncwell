@@ -31,7 +31,7 @@ export class SafetyModal extends Modal {
 
 	override onOpen(): void {
 		const { contentEl } = this;
-		this.setTitle("Syncwell: confirm large sync");
+		this.titleEl.setText("Syncwell: confirm large sync");
 
 		for (const reason of this.trip.reasons) {
 			contentEl.createEl("p", { text: describeReason(reason) });

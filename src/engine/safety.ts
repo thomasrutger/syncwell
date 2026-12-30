@@ -19,7 +19,6 @@
 
 import type { Entry } from "../backends/backend";
 import type { PlanAction, Side } from "./plan";
-import type { SyncedFile } from "./state";
 
 /** User settings of the safety brake. */
 export interface SafetySettings {
@@ -65,8 +64,12 @@ export interface SafetyContext {
 	local: readonly Entry[];
 	/** The remote listing the plan was made from. */
 	remote: readonly Entry[];
-	/** The last synced state the plan was made from. */
-	state: Iterable<readonly [string, SyncedFile]>;
+	/**
+	 * Number of files recorded in the last synced state the plan was made
+	 * from. A count rather than an iterable, so it cannot be silently
+	 * exhausted by {@link planSync} (which consumes `SyncState.entries()`).
+	 */
+	stateFiles: number;
 }
 
 /** One destructive change in a plan. */
@@ -124,7 +127,7 @@ export function checkSafety(
 	const affected = destructiveChanges(plan);
 	const reasons: SafetyReason[] = [];
 
-	const stateFiles = countIterable(context.state);
+	const { stateFiles } = context;
 	const count = affected.length;
 	const total = stateFiles;
 	const overFiles = settings.maxFiles > 0 && count > settings.maxFiles;
@@ -219,12 +222,6 @@ export function destructiveChanges(
 function countFiles(entries: readonly Entry[]): number {
 	let n = 0;
 	for (const entry of entries) if (entry.kind === "file") n++;
-	return n;
-}
-
-function countIterable(items: Iterable<unknown>): number {
-	let n = 0;
-	for (const _ of items) n++;
 	return n;
 }
 
