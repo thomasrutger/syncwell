@@ -32,3 +32,23 @@
 .syncwell-dryrun-path + .syncwell-dryrun-detail {
 	margin-inline-start: var(--size-4-2);
 }
+
+/* Settings tab. */
+.setting-item input.syncwell-invalid {
+	border-color: var(--text-error);
+}
+
+.syncwell-settings-error {
+	color: var(--text-error);
+	font-size: var(--font-ui-small);
+	white-space: pre-wrap;
+}
+
+.syncwell-settings-error:empty {
+	display: none;
+}
+
+.syncwell-ignore-patterns {
+	font-family: var(--font-monospace);
+	width: 100%;
+}
