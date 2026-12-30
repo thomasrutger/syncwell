@@ -85,6 +85,8 @@ Syncwell keeps a small local record of the state of every file after each succes
 
 When in doubt, Syncwell keeps data rather than deleting it.
 
+Deletes always go to a trash, never permanently: locally to the system trash or the vault's `.trash` folder, following Obsidian's "Deleted files" setting (`.trash` also when that setting says to delete permanently), and remotely to the backend's trash (the kDrive trash). A file edited on one side and deleted on the other is restored, and a file that changes between listing and deleting is left alone until the next sync. A folder is only deleted when it is empty, so files added to it on the other side are kept. If either side cannot be listed completely, the sync stops before planning, so a missing listing never deletes anything.
+
 Progress is recorded file by file, so an interrupted sync simply continues next time; files that failed to sync are retried on the next sync, and only one sync runs at a time.
 
 ## Architecture
