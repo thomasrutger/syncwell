@@ -178,7 +178,12 @@ export class KDriveClient {
 		return (await this.send<T>(method, path, options)).data as T;
 	}
 
-	/** Fetches every page of a cursor-paginated GET endpoint. */
+	/**
+	 * Fetches every page of a cursor-paginated GET endpoint.
+	 * @throws OtherBackendError if a page says more items follow but has no
+	 *   usable cursor: a truncated listing must never pass as complete, or
+	 *   the missing items would look deleted.
+	 */
 	async getAll<T>(path: string, query: Query = {}): Promise<T[]> {
 		const items: T[] = [];
 		let cursor: string | undefined;
@@ -187,8 +192,13 @@ export class KDriveClient {
 				query: { ...query, limit: PAGE_LIMIT, cursor },
 			});
 			items.push(...(page.data ?? []));
-			if (!page.has_more || !page.cursor) {
+			if (!page.has_more) {
 				return items;
+			}
+			if (typeof page.cursor !== "string" || page.cursor === "") {
+				throw new OtherBackendError(
+					`kDrive reported more items without a page cursor (GET ${path}).`,
+				);
 			}
 			if (page.cursor === cursor) {
 				throw new OtherBackendError(

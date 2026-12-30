@@ -48,12 +48,26 @@ async function synced(trashOption = "system") {
 	const drive = new FakeKDrive();
 	drive.mkdirs("Private/vault");
 	let intercept: ((req: HttpRequest) => boolean) | undefined;
+	let truncate: ((req: HttpRequest) => boolean) | undefined;
 	const remote = new KDriveBackend(
-		new KDriveConnection(config, async (req) =>
-			intercept?.(req)
-				? { status: 500, headers: {}, text: "{}" }
-				: drive.request(req),
-		),
+		new KDriveConnection(config, async (req) => {
+			if (intercept?.(req)) return { status: 500, headers: {}, text: "{}" };
+			const response = await drive.request(req);
+			if (!truncate?.(req) || !/\/files\/\d+\/files\?/.test(req.url)) {
+				return response;
+			}
+			// One item, "more follow", but no cursor to fetch them with.
+			const body = JSON.parse(response.text);
+			return {
+				...response,
+				text: JSON.stringify({
+					...body,
+					data: body.data.slice(0, 1),
+					has_more: true,
+					cursor: null,
+				}),
+			};
+		}),
 	);
 	const other = new KDriveBackend(new KDriveConnection(config, drive.request));
 	const state = await SyncState.load(new MemoryPersistence(), "target");
@@ -75,6 +89,10 @@ async function synced(trashOption = "system") {
 		/** Fails the remote requests `req` matches with HTTP 500. */
 		failRemote(match?: (req: HttpRequest) => boolean) {
 			intercept = match;
+		},
+		/** Truncates the remote listing pages `req` matches, without a cursor. */
+		truncateRemote(match?: (req: HttpRequest) => boolean) {
+			truncate = match;
 		},
 	};
 }
@@ -316,5 +334,32 @@ describe("incomplete listings", () => {
 		expect(adapter.systemTrash).toEqual([]);
 		expect(drive.trashed()).toEqual(["Private/vault/a.md"]);
 		expect(await files(other)).toEqual({ "b.md": "B", "dir/c.md": "C" });
+	});
+
+	it("falls back to the folder walk when a full listing is truncated", async () => {
+		const ctx = await synced();
+		ctx.truncateRemote((req) => req.url.includes("depth=unlimited"));
+
+		const { plan } = await ctx.engine.sync();
+
+		expect(plan).toEqual([]);
+		expect(ctx.adapter.systemTrash).toEqual([]);
+		expect(ctx.drive.trashed()).toEqual([]);
+	});
+
+	it("deletes nothing when every remote listing is truncated", async () => {
+		const ctx = await synced();
+		const { adapter, local, drive, engine } = ctx;
+		ctx.truncateRemote(() => true);
+
+		await expect(engine.sync()).rejects.toThrow(/page cursor/);
+
+		expect(adapter.systemTrash).toEqual([]);
+		expect(drive.trashed()).toEqual([]);
+		expect(await files(local)).toEqual({
+			"a.md": "A",
+			"b.md": "B",
+			"dir/c.md": "C",
+		});
 	});
 });
