@@ -120,7 +120,7 @@ Releases are created by the [release workflow](.github/workflows/release.yml) wh
 2. On an up-to-date `main`, run `npm version patch` (or `minor`, `major`, or an explicit version). This updates `package.json`, `manifest.json` and `versions.json`, commits, and creates the tag without a `v` prefix (see `.npmrc`).
 3. Push the commit and the tag: `git push origin main --follow-tags`.
 
-The workflow fails if the tag does not equal the version in `manifest.json` and `package.json`, or if `versions.json` has no entry for it. Otherwise it runs lint, tests and the build, and creates a GitHub release with `main.js`, `manifest.json` and `styles.css` attached, which BRAT uses to install and update the plugin.
+The workflow fails if the tag does not equal the version in `manifest.json` and `package.json`, or if `versions.json` has no entry for it that matches `minAppVersion`. Otherwise it runs lint, tests and the build, and creates a GitHub release with `main.js`, `manifest.json` and `styles.css` attached, which BRAT uses to install and update the plugin. Re-running the workflow for an existing release replaces its attached files.
 
 ## Contributing
 
