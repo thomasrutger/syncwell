@@ -16,7 +16,9 @@ import type { KDriveActivity } from "./client";
  *   log is read (activities before the cursor are dropped), which is safe
  *   but slow, and resets once it exceeds {@link MAX_ACTIVITIES};
  * - the format of `new_path`/`old_path` (`/<drive path>`). Paths of live
- *   items are checked against their ids, so a different format resets;
+ *   items are checked against their ids, so a different format resets.
+ *   Deleted items cannot be checked, so a drive-root remote folder (where a
+ *   wrong prefix would still look in scope) always resets until #23;
  * - the delay before an activity becomes visible ({@link ACTIVITY_OVERLAP_S}).
  */
 

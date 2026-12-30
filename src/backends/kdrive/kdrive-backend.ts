@@ -104,6 +104,8 @@ interface Located {
  * unexpected paths or timestamps, the remote folder itself changed, a cursor
  * older than `MAX_CURSOR_AGE_S`, too many activities, or the endpoint is
  * unavailable). See `changes.ts` for the API details that are unverified.
+ * When the remote folder is the drive root it always returns `reset`, until
+ * the activity path format is verified live (#23).
  */
 export class KDriveBackend implements Backend {
 	readonly mtimePrecisionMs = 1000;
@@ -448,6 +450,14 @@ export class KDriveBackend implements Backend {
 			throw new NotFoundError(
 				`The remote folder "/${this.connection.config.remoteFolder}" does not exist on kDrive.`,
 			);
+		}
+		// With the drive root as remote folder, every activity path is in
+		// scope, so a deleted item logged in an unexpected path format would
+		// be reported as a delete of the wrong path and the real delete lost.
+		// Live items are checked against their ids, deleted ones cannot be.
+		// Until the format is verified live (#23), always use a full listing.
+		if (root.id === KDRIVE_ROOT_ID) {
+			return { type: "reset" };
 		}
 		const parsed = cursor === null ? null : parseCursor(cursor);
 		if (cursor !== null && parsed?.rootId !== root.id) {

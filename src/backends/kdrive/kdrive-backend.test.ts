@@ -982,21 +982,11 @@ describe("KDriveBackend changesSince", () => {
 		});
 
 		it("for a live item not at the path the log names", async () => {
-			const drive = new FakeKDrive();
-			const backend = new KDriveBackend(
-				new KDriveConnection(
-					{ ...fakeConfig, remoteFolder: "" },
-					drive.request,
-				),
-			);
-			const begin = await backend.changesSince(null);
-			if (begin.type !== "changes") throw new Error("expected changes");
-			drive.addFile(1, "top.md", "t");
+			const { drive, backend, vault, cursor } = await start();
+			drive.addFile(vault, "a.md", "a");
 			const logged = drive.activities[drive.activities.length - 1];
-			if (logged) logged.new_path = "/My kDrive/top.md";
-			expect(await backend.changesSince(begin.cursor)).toEqual({
-				type: "reset",
-			});
+			if (logged) logged.new_path = "/Private/vault/b.md";
+			expect(await backend.changesSince(cursor())).toEqual({ type: "reset" });
 		});
 
 		it("when too many activities would enlarge the cursor", async () => {
@@ -1086,22 +1076,26 @@ describe("KDriveBackend changesSince", () => {
 		}
 	});
 
-	it("reads the log of the drive root without a folder id", async () => {
+	it("always needs a full listing when the remote folder is the drive root", async () => {
 		const drive = new FakeKDrive();
+		const top = drive.addFile(1, "top.md", "t");
 		const backend = new KDriveBackend(
 			new KDriveConnection({ ...fakeConfig, remoteFolder: "" }, drive.request),
 		);
-		const begin = await backend.changesSince(null);
-		if (begin.type !== "changes") throw new Error("expected changes");
-		drive.addFile(1, "top.md", "t");
-		expect(await backend.changesSince(begin.cursor)).toMatchObject({
-			type: "changes",
-			changes: [{ type: "changed", entry: { path: "top.md" } }],
-		});
+		expect(await backend.changesSince(null)).toEqual({ type: "reset" });
+		// A delete logged in an unexpected path format must not be reported
+		// as a delete of another path (#23).
+		drive.move(top, { trash: true });
+		const logged = drive.activities[drive.activities.length - 1];
+		if (logged) logged.new_path = "/My kDrive/top.md";
+		const since = drive.clock - 60;
+		expect(
+			await backend.changesSince(`kdrive-activities.v1:1:${since}:`),
+		).toEqual({ type: "reset" });
 		expect(
 			drive.requests.some((r) =>
-				new URL(r.url).pathname.endsWith("/files/activities"),
+				new URL(r.url).pathname.endsWith("/activities"),
 			),
-		).toBe(true);
+		).toBe(false);
 	});
 });
