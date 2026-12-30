@@ -84,6 +84,7 @@ src/
   main.ts            Obsidian plugin entry point and commands
   settings.ts        Settings tab
   engine/            Backend-independent sync engine (state, diffing, conflicts, safety checks)
+  ui/                Modals and other Obsidian UI (e.g. the safety brake confirmation)
   backends/
     backend.ts       Backend interface
     kdrive/          Infomaniak kDrive backend
