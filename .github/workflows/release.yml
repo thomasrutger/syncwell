@@ -1,0 +1,76 @@
+name: Release
+
+# Obsidian convention: the tag is the bare version (e.g. `0.1.0`, no `v` prefix).
+# Tags like `0.2.0-beta.1` are published as pre-releases.
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+      - "[0-9]+.[0-9]+.[0-9]+-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # npm ci/build run dev-dependency code; don't leave the write token in .git/config.
+          persist-credentials: false
+      - name: Check tag matches manifest.json, package.json and versions.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node <<'EOF'
+            const fs = require("node:fs");
+            const tag = process.env.TAG;
+            const read = (f) => JSON.parse(fs.readFileSync(f, "utf8"));
+            const errors = [];
+            const manifest = read("manifest.json");
+            if (manifest.version !== tag) errors.push(`manifest.json version is ${manifest.version}`);
+            const pkg = read("package.json");
+            if (pkg.version !== tag) errors.push(`package.json version is ${pkg.version}`);
+            const versions = read("versions.json");
+            if (!Object.hasOwn(versions, tag)) {
+              errors.push("versions.json has no entry for this version");
+            } else if (versions[tag] !== manifest.minAppVersion) {
+              errors.push(`versions.json maps it to ${versions[tag]}, but manifest.json minAppVersion is ${manifest.minAppVersion}`);
+            }
+            if (errors.length) {
+              for (const e of errors) console.log(`::error::Tag ${tag}: ${e}`);
+              process.exit(1);
+            }
+          EOF
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      # `npm run build` runs `tsc` (type check) before bundling with esbuild.
+      - run: npm run build
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          assets=(main.js manifest.json styles.css)
+          # Re-runs (or a run that failed mid-upload) replace the assets of the existing release.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            prerelease=()
+            if [[ "$TAG" == *-* ]]; then prerelease=(--prerelease); fi
+            gh release create "$TAG" "${assets[@]}" \
+              --verify-tag --title "$TAG" --generate-notes "${prerelease[@]}"
+          fi

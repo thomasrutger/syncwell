@@ -41,8 +41,10 @@ Ideas for later: WebDAV, S3-compatible storage, local folder (for testing).
 Syncwell is not yet in the Obsidian community plugin list. Until then, install it with [BRAT](https://github.com/TfTHacker/obsidian42-brat):
 
 1. Install and enable **BRAT** from Settings → Community plugins.
-2. In BRAT, choose **Add beta plugin** and enter this repository's URL.
+2. In BRAT, choose **Add beta plugin** and enter this repository's URL: `https://github.com/thomasrutger/syncwell`.
 3. Enable **Syncwell** under Settings → Community plugins.
+
+BRAT installs the files attached to the latest GitHub release and checks for new releases to update the plugin.
 
 ### Manual installation
 
@@ -109,6 +111,16 @@ npm run lint    # lint and format check (Biome; `npm run format` fixes)
 ```
 
 To try a development build, link or copy the build output into a **test vault's** `.obsidian/plugins/syncwell/` folder and point the plugin at a **test folder** on your storage.
+
+### Releasing
+
+Releases are created by the [release workflow](.github/workflows/release.yml) when a version tag is pushed. Following the Obsidian convention, the tag is the bare version (`0.1.0`, **not** `v0.1.0`); tags with a `v` prefix do not trigger a release. Tags with a suffix such as `0.2.0-beta.1` are published as pre-releases.
+
+1. If the release needs a newer Obsidian version, update `minAppVersion` in `manifest.json` first.
+2. On an up-to-date `main`, run `npm version patch` (or `minor`, `major`, or an explicit version). This updates `package.json`, `manifest.json` and `versions.json`, commits, and creates the tag without a `v` prefix (see `.npmrc`).
+3. Push the commit and the tag: `git push origin main --follow-tags`.
+
+The workflow fails if the tag does not equal the version in `manifest.json` and `package.json`, or if `versions.json` has no entry for it that matches `minAppVersion`. Otherwise it runs lint, tests and the build, and creates a GitHub release with `main.js`, `manifest.json` and `styles.css` attached, which BRAT uses to install and update the plugin. Re-running the workflow for an existing release replaces its attached files.
 
 ## Contributing
 
