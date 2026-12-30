@@ -189,7 +189,9 @@ export class SyncwellSettingTab extends PluginSettingTab {
 	}
 
 	override hide(): void {
-		void this.commitPending().then(() => this.host.flushSettings());
+		this.commitPending()
+			.then(() => this.host.flushSettings())
+			.catch(logSaveError);
 		super.hide();
 	}
 
@@ -218,7 +220,7 @@ export class SyncwellSettingTab extends PluginSettingTab {
 				await this.host.saveSettings();
 			};
 			text.inputEl.addEventListener("change", () => {
-				void commit();
+				commit().catch(logSaveError);
 			});
 			this.pendingCommits.push(commit);
 		});
@@ -293,10 +295,10 @@ export class SyncwellSettingTab extends PluginSettingTab {
 	private async testConnection(createFolder: boolean): Promise<void> {
 		if (this.testing) return;
 		this.testing = true;
-		await this.commitPending();
-		const kdrive = { ...this.host.settings.kdrive };
 		const notice = new Notice("Syncwell: testing the kDrive connection…", 0);
 		try {
+			await this.commitPending();
+			const kdrive = { ...this.host.settings.kdrive };
 			await createKDriveConnection(kdrive).checkConnection({ createFolder });
 			notice.hide();
 			new Notice(connectionOkMessage(kdrive.remoteFolder, createFolder));
@@ -334,4 +336,8 @@ export class SyncwellSettingTab extends PluginSettingTab {
 				});
 			});
 	}
+}
+
+function logSaveError(error: unknown): void {
+	console.error("Syncwell: could not save settings", error);
 }
