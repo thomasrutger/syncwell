@@ -39,6 +39,8 @@ export interface SyncwellSettings {
 	syncOnStartup: boolean;
 	/** Sync every this many minutes; `0` turns interval sync off. */
 	syncIntervalMinutes: number;
+	/** Sync a short while after files in the vault change. */
+	syncOnFileChange: boolean;
 	/** Safety brake thresholds (see `./engine/safety`). */
 	safety: SafetySettings;
 	/** User ignore patterns, one per line (see `./engine/ignore`). */
@@ -57,6 +59,7 @@ export function defaultSettings(deviceName = "device"): SyncwellSettings {
 		kdrive: { driveId: "", token: "", remoteFolder: "" },
 		syncOnStartup: false,
 		syncIntervalMinutes: 0,
+		syncOnFileChange: false,
 		safety: { ...DEFAULT_SAFETY_SETTINGS },
 		ignorePatterns: "",
 		syncConfigDir: false,
@@ -132,6 +135,7 @@ export function migrateSettings(
 			d.syncIntervalMinutes,
 			MAX_SYNC_INTERVAL_MINUTES,
 		),
+		syncOnFileChange: bool(raw.syncOnFileChange, d.syncOnFileChange),
 		safety: {
 			enabled: bool(safety.enabled, d.safety.enabled),
 			maxFiles: int(safety.maxFiles, d.safety.maxFiles),

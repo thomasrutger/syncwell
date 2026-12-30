@@ -19,6 +19,7 @@ describe("defaultSettings", () => {
 			kdrive: { driveId: "", token: "", remoteFolder: "" },
 			syncOnStartup: false,
 			syncIntervalMinutes: 0,
+			syncOnFileChange: false,
 			ignorePatterns: "",
 			syncConfigDir: false,
 			deviceName: "Mac",
@@ -70,6 +71,7 @@ describe("migrateSettings", () => {
 			{
 				kdrive: { driveId: " 123 ", token: "secret\n" },
 				syncIntervalMinutes: 15,
+				syncOnFileChange: true,
 				safety: { maxFiles: 0 },
 				ignorePatterns: "Private/\n*.tmp",
 				deviceName: "laptop",
@@ -82,6 +84,7 @@ describe("migrateSettings", () => {
 			remoteFolder: "",
 		});
 		expect(settings.syncIntervalMinutes).toBe(15);
+		expect(settings.syncOnFileChange).toBe(true);
 		expect(settings.safety).toEqual({
 			...DEFAULT_SAFETY_SETTINGS,
 			maxFiles: 0,
@@ -99,6 +102,7 @@ describe("migrateSettings", () => {
 				kdrive: "nope",
 				syncOnStartup: "yes",
 				syncIntervalMinutes: 99999,
+				syncOnFileChange: "on",
 				safety: {
 					enabled: 1,
 					maxFiles: -3,
