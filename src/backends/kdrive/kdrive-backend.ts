@@ -1,9 +1,12 @@
 import {
 	type Backend,
 	baseName,
+	type Change,
+	type ChangesResult,
 	ConflictError,
 	type DeleteOptions,
 	type Entry,
+	type EntryKind,
 	type Expected,
 	InvalidPathError,
 	joinPath,
@@ -14,6 +17,15 @@ import {
 	parentPath,
 	type WriteOptions,
 } from "../backend";
+import {
+	ACTIVITY_OVERLAP_S,
+	encodeCursor,
+	MAX_ACTIVITIES,
+	MAX_CURSOR_AGE_S,
+	parseCursor,
+	type TouchedPaths,
+	touchedPaths,
+} from "./changes";
 import { isValidEtag, type KDriveFile } from "./client";
 import type { KDriveConnection } from "./connection";
 import { KDriveBusyError } from "./errors";
@@ -82,6 +94,13 @@ interface Located {
  * preconditions (these endpoints have no `If-Match`), are check-then-act; a
  * remote change in between is replaced or moved (deletes go to the kDrive
  * trash and overwrites keep a version, so both can be recovered).
+ *
+ * `changesSince` reads the kDrive activity log of the remote folder: the
+ * activities name the touched paths, and each one is then looked up fresh,
+ * so the reported changes describe the current state. It returns `reset`
+ * whenever the log cannot be trusted to be complete (unknown actions,
+ * unexpected paths, the remote folder itself changed, a cursor older than
+ * `MAX_CURSOR_AGE_S`, or the endpoint is unavailable).
  */
 export class KDriveBackend implements Backend {
 	readonly mtimePrecisionMs = 1000;
@@ -418,6 +437,166 @@ export class KDriveBackend implements Backend {
 		return this.connection.checkConnection();
 	}
 
+	async changesSince(cursor: string | null): Promise<ChangesResult> {
+		const rootPath = this.connection.drivePath("");
+		const { client, resolver } = this.connection;
+		const root = await resolver.resolve(rootPath);
+		if (root?.kind !== "folder") {
+			throw new NotFoundError(
+				`The remote folder "/${this.connection.config.remoteFolder}" does not exist on kDrive.`,
+			);
+		}
+		const parsed = cursor === null ? null : parseCursor(cursor);
+		if (cursor !== null && parsed?.rootId !== root.id) {
+			return { type: "reset" };
+		}
+		try {
+			let since = parsed?.since;
+			if (since === undefined) {
+				const { responseAt } = await client.listActivities(root.id);
+				if (responseAt === undefined) {
+					return { type: "reset" };
+				}
+				since = responseAt - ACTIVITY_OVERLAP_S;
+			}
+			// One second earlier in case `from_date` is exclusive.
+			const log = await client.listActivities(
+				root.id,
+				since - 1,
+				MAX_ACTIVITIES,
+			);
+			const { responseAt } = log;
+			if (
+				log.truncated ||
+				responseAt === undefined ||
+				responseAt - since > MAX_CURSOR_AGE_S
+			) {
+				return { type: "reset" };
+			}
+			const activities = log.activities.filter((a) => a.created_at >= since);
+			let changes: Change[] = [];
+			if (parsed) {
+				const seen = new Set(parsed.seen);
+				const touched = touchedPaths(
+					activities.filter((a) => !seen.has(a.id)),
+					root.id,
+					this.connection.config.remoteFolder,
+				);
+				if (touched === null) {
+					return { type: "reset" };
+				}
+				changes = await this.currentState(touched);
+			}
+			const next = Math.max(since, responseAt - ACTIVITY_OVERLAP_S);
+			return {
+				type: "changes",
+				changes,
+				cursor: encodeCursor({
+					rootId: root.id,
+					since: next,
+					seen: activities.filter((a) => a.created_at >= next).map((a) => a.id),
+				}),
+			};
+		} catch (error) {
+			// The activity endpoint is missing or rejected the query, or the
+			// remote folder was replaced: fall back to a full listing.
+			if (
+				error instanceof OtherBackendError ||
+				error instanceof NotFoundError
+			) {
+				resolver.invalidate(rootPath);
+				return { type: "reset" };
+			}
+			throw error;
+		}
+	}
+
+	/**
+	 * Looks up every touched path and reports its current state: moves
+	 * first, then deletions, then changed entries (parents first). A folder
+	 * that exists is reported with its whole subtree, since a folder moved in
+	 * or restored brings descendants without activities of their own.
+	 */
+	private async currentState(touched: TouchedPaths): Promise<Change[]> {
+		const listings = new Map<
+			string,
+			Promise<{ id: number; children: KDriveFile[] } | null>
+		>();
+		const lookup = async (path: string): Promise<Entry | null> => {
+			const drivePath = this.connection.drivePath(path);
+			const parent = parentPath(drivePath);
+			let listing = listings.get(parent);
+			if (!listing) {
+				listing = this.freshChildren(parent);
+				listings.set(parent, listing);
+			}
+			const children = (await listing)?.children ?? [];
+			const name = baseName(drivePath);
+			const matches = children.filter((f) => f.name.normalize("NFC") === name);
+			if (matches.length > 1) {
+				throw ambiguous(path);
+			}
+			const file = matches[0];
+			if (!file) {
+				return null;
+			}
+			requireSettled(path, file);
+			return toEntry(path, file);
+		};
+
+		const moves: Change[] = [];
+		const pending = new Map(touched.paths);
+		for (const move of touched.moves) {
+			const [before, after] = await Promise.all([
+				lookup(move.from),
+				lookup(move.to),
+			]);
+			if (before === null && after?.id === String(move.fileId)) {
+				moves.push({ type: "moved", from: move.from, entry: after });
+				pending.delete(move.from);
+				pending.delete(move.to);
+			}
+		}
+		const deleted: Change[] = [];
+		const changed = new Map<string, Entry>();
+		for (const [path, kind] of [...pending].sort(([a], [b]) => compare(a, b))) {
+			const entry = await lookup(path);
+			if (entry === null) {
+				deleted.push({ type: "deleted", path, kind: deletedKind(kind) });
+				continue;
+			}
+			changed.set(path, entry);
+			if (entry.kind === "folder") {
+				for (const child of await this.subtree(path)) {
+					changed.set(child.path, child);
+				}
+			}
+		}
+		const sorted = [...changed.values()].sort((a, b) =>
+			compare(a.path, b.path),
+		);
+		return [
+			...moves,
+			...deleted,
+			...sorted.map((entry): Change => ({ type: "changed", entry })),
+		];
+	}
+
+	/** Lists everything below a vault folder, folder by folder. */
+	private async subtree(folder: string): Promise<Entry[]> {
+		const result: Entry[] = [];
+		const pending = [folder];
+		for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+			for (const entry of await this.list(next)) {
+				result.push(entry);
+				if (entry.kind === "folder") {
+					pending.push(entry.path);
+				}
+			}
+		}
+		return result;
+	}
+
 	/**
 	 * Renames in place. kDrive may refuse a rename that only changes case as
 	 * a clash with the item itself; then it renames via a temporary name.
@@ -519,6 +698,19 @@ export class KDriveBackend implements Backend {
 		}
 		return result;
 	}
+}
+
+function compare(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Kind reported for a path that no longer exists. When the activities do
+ * not say, `folder` is used: nothing exists at or below the path, so a
+ * deleted folder (which covers its subtree) is still accurate.
+ */
+function deletedKind(kind: EntryKind | undefined): EntryKind {
+	return kind ?? "folder";
 }
 
 function ambiguous(path: string): ConflictError {

@@ -1,4 +1,9 @@
-import type { HttpRequest, HttpResponse, KDriveFile } from "./client";
+import type {
+	HttpRequest,
+	HttpResponse,
+	KDriveActivity,
+	KDriveFile,
+} from "./client";
 
 /** Drive id served by {@link FakeKDrive}. */
 export const FAKE_DRIVE_ID = "42";
@@ -25,6 +30,12 @@ export interface FakeKDriveOptions {
 	uploadWithoutHash?: boolean;
 	/** Omit ETags, so writes cannot use `If-Match`. */
 	withoutEtag?: boolean;
+	/** Answer the activity endpoints with HTTP 404 `route_not_found`. */
+	withoutActivities?: boolean;
+	/** Return activities from the whole drive, ignoring the folder scope. */
+	unscopedActivities?: boolean;
+	/** Omit `response_at` from activity responses. */
+	withoutResponseAt?: boolean;
 }
 
 const json = (status: number, body: unknown): HttpResponse => ({
@@ -54,8 +65,15 @@ export class FakeKDrive {
 	readonly requests: HttpRequest[] = [];
 	/** Ids of items locked by another application (HTTP 403 `lock_error`). */
 	readonly locked = new Set<number>();
+	/** Ids of items reported with status `uploading`. */
+	readonly uploading = new Set<number>();
+	/** Server time in seconds, used for activities; tests may advance it. */
+	clock = 1_700_000_000;
+	/** The activity log, oldest first; tests may append to it. */
+	readonly activities: KDriveActivity[] = [];
 	private readonly nodes = new Map<number, Node>();
 	private nextId = 2;
+	private nextActivityId = 1;
 
 	constructor(readonly options: FakeKDriveOptions = {}) {
 		this.nodes.set(1, this.node(1, "", "dir", 0));
@@ -65,11 +83,40 @@ export class FakeKDrive {
 	mkdirs(path: string): number {
 		let id = 1;
 		for (const name of path.split("/").filter(Boolean)) {
-			id =
-				this.child(id, name)?.id ??
-				this.add(this.node(this.nextId++, name, "dir", id)).id;
+			const existing = this.child(id, name);
+			if (existing) {
+				id = existing.id;
+			} else {
+				id = this.add(this.node(this.nextId++, name, "dir", id)).id;
+				this.log("file_create", id);
+			}
 		}
 		return id;
+	}
+
+	/** Drive path of a node as kDrive reports it, e.g. `/Private/a.md`. */
+	pathOf(id: number): string {
+		const names: string[] = [];
+		for (
+			let n = this.nodes.get(id);
+			n && n.id !== 1;
+			n = this.nodes.get(n.parent)
+		) {
+			names.unshift(n.name);
+		}
+		return `/${names.join("/")}`;
+	}
+
+	/** Records an activity for a node at the current clock. */
+	log(action: string, id: number, oldPath?: string): void {
+		this.activities.push({
+			id: this.nextActivityId++,
+			created_at: this.clock,
+			action,
+			file_id: id,
+			new_path: this.pathOf(id),
+			...(oldPath === undefined ? {} : { old_path: oldPath }),
+		});
 	}
 
 	request = async (req: HttpRequest): Promise<HttpResponse> => {
@@ -98,6 +145,13 @@ export class FakeKDrive {
 		if (m !== undefined) {
 			const node = this.live(m);
 			return node ? ok(this.toFile(node)) : error(404, "object_not_found");
+		}
+		if (route === "GET /3/drive/D/files/activities") {
+			return this.listActivities(1, url);
+		}
+		m = id(/^GET \/3\/drive\/D\/files\/(\d+)\/activities$/);
+		if (m !== undefined) {
+			return this.listActivities(m, url);
 		}
 		m = id(/^POST \/3\/drive\/D\/files\/(\d+)\/directory$/);
 		if (m !== undefined) {
@@ -150,6 +204,7 @@ export class FakeKDrive {
 				return error(404, "object_not_found");
 			}
 			node.trashed = true;
+			this.log("file_trash", node.id);
 			return ok({ cancel_id: "c", valid_until: 0 });
 		}
 		return error(404, "route_not_found");
@@ -198,6 +253,44 @@ export class FakeKDrive {
 		);
 	}
 
+	private listActivities(id: number, url: URL): HttpResponse {
+		if (this.options.withoutActivities) {
+			return error(404, "route_not_found");
+		}
+		const dir = this.live(id);
+		if (dir?.type !== "dir") {
+			return error(404, "object_not_found");
+		}
+		if (url.searchParams.get("depth") !== "unlimited") {
+			return error(400, "validation_failed");
+		}
+		const prefix = id === 1 ? "/" : `${this.pathOf(id)}/`;
+		const inside = (path?: string | null) =>
+			typeof path === "string" &&
+			(path === this.pathOf(id) || path.startsWith(prefix));
+		const from = Number(url.searchParams.get("from_date") ?? 0);
+		const items = this.activities
+			.filter(
+				(a) =>
+					a.created_at >= from &&
+					(this.options.unscopedActivities ||
+						inside(a.new_path) ||
+						inside(a.old_path)),
+			)
+			.map((a) => {
+				const node = this.nodes.get(a.file_id);
+				return { ...a, file: node ? this.toFile(node) : null };
+			});
+		const limit = Number(url.searchParams.get("limit") ?? 10);
+		const start = Number(url.searchParams.get("cursor") ?? 0);
+		const more = start + limit < items.length;
+		return ok(items.slice(start, start + limit), {
+			has_more: more,
+			cursor: more ? String(start + limit) : null,
+			...(this.options.withoutResponseAt ? {} : { response_at: this.clock }),
+		});
+	}
+
 	private createDirectory(parentId: number, name: string): HttpResponse {
 		const parent = this.live(parentId);
 		if (parent?.type !== "dir") {
@@ -207,6 +300,7 @@ export class FakeKDrive {
 			return error(409, "conflict_error");
 		}
 		const node = this.add(this.node(this.nextId++, name, "dir", parentId));
+		this.log("file_create", node.id);
 		return ok(this.toFile(node));
 	}
 
@@ -235,6 +329,7 @@ export class FakeKDrive {
 				return error(412, "file_concurrent_modification_error");
 			}
 			this.setContent(node, content, mtime);
+			this.log("file_update", node.id);
 			return ok(this.toFile(node, this.options.uploadWithoutHash));
 		}
 		const parentId = Number(q.get("directory_id"));
@@ -251,10 +346,12 @@ export class FakeKDrive {
 				return error(403, "lock_error");
 			}
 			this.setContent(existing, content, mtime);
+			this.log("file_update", existing.id);
 			return ok(this.toFile(existing, this.options.uploadWithoutHash));
 		}
 		const node = this.add(this.node(this.nextId++, name, "file", parentId));
 		this.setContent(node, content, mtime);
+		this.log("file_create", node.id);
 		return ok(this.toFile(node, this.options.uploadWithoutHash));
 	}
 
@@ -281,21 +378,36 @@ export class FakeKDrive {
 		) {
 			return error(409, "conflict_error");
 		}
+		const oldPath = this.pathOf(node.id);
 		node.parent = parentId;
 		node.name = name;
+		this.log(rename ? "file_rename" : "file_move", node.id, oldPath);
 		return ok({ cancel_id: "c", valid_until: 0 });
 	}
 
-	/** Renames, moves or trashes an item as another client would. */
+	/**
+	 * Renames, moves, trashes or restores an item as another client would,
+	 * and logs the activity.
+	 */
 	move(
 		id: number,
 		change: { name?: string; parent?: number; trash?: boolean },
 	) {
 		const node = this.nodes.get(id);
 		if (node) {
+			const oldPath = this.pathOf(id);
+			const moved =
+				(change.name ?? node.name) !== node.name ||
+				(change.parent ?? node.parent) !== node.parent;
 			node.name = change.name ?? node.name;
 			node.parent = change.parent ?? node.parent;
-			node.trashed = change.trash ?? node.trashed;
+			if (moved) {
+				this.log("file_move", id, oldPath);
+			}
+			if (change.trash !== undefined && change.trash !== node.trashed) {
+				node.trashed = change.trash;
+				this.log(change.trash ? "file_trash" : "file_restore", id);
+			}
 		}
 	}
 
@@ -313,6 +425,14 @@ export class FakeKDrive {
 			.sort();
 	}
 
+	/** Creates a file as another client would, and logs the activity. */
+	addFile(parent: number, name: string, text: string): number {
+		const node = this.add(this.node(this.nextId++, name, "file", parent));
+		this.setContent(node, new TextEncoder().encode(text), this.clock);
+		this.log("file_create", node.id);
+		return node.id;
+	}
+
 	/** Changes a file's content as another client would. */
 	edit(id: number, text: string): void {
 		const node = this.nodes.get(id);
@@ -322,6 +442,7 @@ export class FakeKDrive {
 				new TextEncoder().encode(text),
 				node.lastModifiedAt + 1,
 			);
+			this.log("file_update", id);
 		}
 	}
 
@@ -395,9 +516,11 @@ export class FakeKDrive {
 			type: node.type,
 			status: node.trashed
 				? "trashed"
-				: this.live(node.id)
-					? "ok"
-					: "trash_inherited",
+				: !this.live(node.id)
+					? "trash_inherited"
+					: this.uploading.has(node.id)
+						? "uploading"
+						: "ok",
 			last_modified_at: node.lastModifiedAt,
 			parent_id: node.parent,
 		};
