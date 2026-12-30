@@ -14,6 +14,8 @@ interface Node {
 	trashed: boolean;
 	content: Uint8Array;
 	lastModifiedAt: number;
+	/** Bumped on every content change; part of the ETag. */
+	version: number;
 }
 
 export interface FakeKDriveOptions {
@@ -21,6 +23,8 @@ export interface FakeKDriveOptions {
 	caseOnlyRenameConflict?: boolean;
 	/** Return uploads without a hash, as if it were not computed yet. */
 	uploadWithoutHash?: boolean;
+	/** Omit ETags, so writes cannot use `If-Match`. */
+	withoutEtag?: boolean;
 }
 
 const json = (status: number, body: unknown): HttpResponse => ({
@@ -48,6 +52,8 @@ function fnv1a(data: Uint8Array): string {
  */
 export class FakeKDrive {
 	readonly requests: HttpRequest[] = [];
+	/** Ids of items locked by another application (HTTP 403 `lock_error`). */
+	readonly locked = new Set<number>();
 	private readonly nodes = new Map<number, Node>();
 	private nextId = 2;
 
@@ -96,6 +102,12 @@ export class FakeKDrive {
 		m = id(/^POST \/3\/drive\/D\/files\/(\d+)\/directory$/);
 		if (m !== undefined) {
 			return this.createDirectory(m, this.body(req).name);
+		}
+		const target = id(
+			/^(?:POST|DELETE) \/[23]\/drive\/D\/files\/(\d+)(?:\/(?:rename|move\/\d+))?$/,
+		);
+		if (target !== undefined && this.locked.has(target)) {
+			return error(403, "lock_error");
 		}
 		if (route === "POST /3/drive/D/upload") {
 			return this.upload(req, url);
@@ -204,24 +216,43 @@ export class FakeKDrive {
 		if (Number(q.get("total_size")) !== content.byteLength) {
 			return error(400, "upload_error");
 		}
+		const mtime = Number(q.get("last_modified_at") ?? 1_700_000_000);
+		if (q.has("file_id")) {
+			if (q.has("file_name") || q.has("directory_id") || q.has("conflict")) {
+				return error(400, "validation_failed");
+			}
+			const node = this.live(Number(q.get("file_id")));
+			if (node?.type !== "file") {
+				return error(404, "object_not_found");
+			}
+			if (this.locked.has(node.id)) {
+				return error(403, "lock_error");
+			}
+			const ifMatch = req.headers["If-Match"];
+			if (ifMatch !== undefined && ifMatch !== this.etag(node)) {
+				return error(412, "file_concurrent_modification_error");
+			}
+			this.setContent(node, content, mtime);
+			return ok(this.toFile(node, this.options.uploadWithoutHash));
+		}
 		const parentId = Number(q.get("directory_id"));
 		if (this.live(parentId)?.type !== "dir") {
 			return error(404, "upload_destination_not_found_error");
 		}
 		const name = q.get("file_name") ?? "";
-		const mtime = Number(q.get("last_modified_at") ?? 1_700_000_000);
 		const existing = this.clash(parentId, name);
 		if (existing) {
 			if (q.get("conflict") !== "version" || existing.type !== "file") {
 				return error(409, "file_already_exists_error");
 			}
-			existing.content = content;
-			existing.lastModifiedAt = mtime;
+			if (this.locked.has(existing.id)) {
+				return error(403, "lock_error");
+			}
+			this.setContent(existing, content, mtime);
 			return ok(this.toFile(existing, this.options.uploadWithoutHash));
 		}
 		const node = this.add(this.node(this.nextId++, name, "file", parentId));
-		node.content = content;
-		node.lastModifiedAt = mtime;
+		this.setContent(node, content, mtime);
 		return ok(this.toFile(node, this.options.uploadWithoutHash));
 	}
 
@@ -253,6 +284,28 @@ export class FakeKDrive {
 		return ok({ cancel_id: "c", valid_until: 0 });
 	}
 
+	/** Changes a file's content as another client would. */
+	edit(id: number, text: string): void {
+		const node = this.nodes.get(id);
+		if (node) {
+			this.setContent(
+				node,
+				new TextEncoder().encode(text),
+				node.lastModifiedAt + 1,
+			);
+		}
+	}
+
+	private setContent(node: Node, content: Uint8Array, mtime: number): void {
+		node.content = content;
+		node.lastModifiedAt = mtime;
+		node.version++;
+	}
+
+	private etag(node: Node): string {
+		return `${fnv1a(node.content)}${node.version.toString(16).padStart(8, "0")}`;
+	}
+
 	private node(
 		id: number,
 		name: string,
@@ -267,6 +320,7 @@ export class FakeKDrive {
 			trashed: false,
 			content: new Uint8Array(),
 			lastModifiedAt: 1_700_000_000,
+			version: 0,
 		};
 	}
 
@@ -317,6 +371,7 @@ export class FakeKDrive {
 		if (node.type === "file") {
 			file.size = node.content.byteLength;
 			file.hash = withoutHash ? null : `xxh3:${fnv1a(node.content)}`;
+			file.etag = this.options.withoutEtag ? null : this.etag(node);
 		}
 		return file;
 	}

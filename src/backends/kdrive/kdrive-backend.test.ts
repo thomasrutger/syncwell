@@ -180,7 +180,7 @@ describe("KDriveBackend", () => {
 		const listing = drive.requests.filter((r) => r.url.includes("/11/files"));
 		expect(listing).toHaveLength(2);
 		expect(new URL(listing[0]?.url ?? "").searchParams.get("with")).toBe(
-			"hash",
+			"hash,etag",
 		);
 		expect((await backend.list("sub/deep")).map((e) => e.path)).toEqual([
 			"sub/deep/d.md",
@@ -430,6 +430,75 @@ describe("KDriveBackend mutations", () => {
 		}
 		return { ...found, url: new URL(found.url) };
 	};
+
+	it("overwrites the checked file by id with If-Match", async () => {
+		const { backend, drive } = fakeBackend();
+		const entry = await backend.write("a.md", bytes("x"), { mtime: MTIME });
+		await backend.write("a.md", bytes("y"), { mtime: MTIME, expected: entry });
+		const upload = lastRequest(drive, /\/upload\?/);
+		expect(upload.url.searchParams.get("file_id")).toBe(entry.id);
+		expect(upload.url.searchParams.has("conflict")).toBe(false);
+		expect(upload.headers["If-Match"]).toMatch(/^[0-9a-f]{16}$/);
+	});
+
+	it("rejects an overwrite when the file changes after the check", async () => {
+		const { backend, drive } = fakeBackend();
+		const entry = await backend.write("a.md", bytes("x"), { mtime: MTIME });
+		const request = drive.request;
+		const racing = new KDriveBackend(
+			new KDriveConnection(fakeConfig, async (req) => {
+				if (req.url.includes("/upload?")) {
+					drive.edit(Number(entry.id), "theirs");
+				}
+				return request(req);
+			}),
+		);
+		await expect(
+			racing.write("a.md", bytes("mine"), { mtime: MTIME, expected: entry }),
+		).rejects.toBeInstanceOf(ConflictError);
+		expect(new TextDecoder().decode(await backend.read("a.md"))).toBe("theirs");
+	});
+
+	it("overwrites by name when kDrive reports no ETag", async () => {
+		const { backend, drive } = fakeBackend({ withoutEtag: true });
+		const entry = await backend.write("a.md", bytes("x"), { mtime: MTIME });
+		await backend.write("a.md", bytes("y"), { mtime: MTIME, expected: entry });
+		const upload = lastRequest(drive, /\/upload\?/);
+		expect(upload.url.searchParams.get("conflict")).toBe("version");
+		expect(upload.headers["If-Match"]).toBeUndefined();
+		expect(new TextDecoder().decode(await backend.read("a.md"))).toBe("y");
+	});
+
+	it("reports locked items as busy", async () => {
+		const { backend, drive } = fakeBackend();
+		const entry = await backend.write("a.md", bytes("x"), { mtime: MTIME });
+		drive.locked.add(Number(entry.id));
+		for (const attempt of [
+			backend.write("a.md", bytes("y"), { mtime: MTIME, expected: entry }),
+			backend.write("a.md", bytes("y"), { mtime: MTIME }),
+			backend.rename("a.md", "b.md"),
+			backend.delete("a.md"),
+		]) {
+			await expect(attempt).rejects.toBeInstanceOf(KDriveBusyError);
+		}
+	});
+
+	it("restores the name when a case-only rename fails halfway", async () => {
+		const { backend, drive } = fakeBackend({ caseOnlyRenameConflict: true });
+		await backend.write("Note.md", bytes("x"), { mtime: MTIME });
+		let renames = 0;
+		const flaky = new KDriveBackend(
+			new KDriveConnection(fakeConfig, async (req) =>
+				req.url.endsWith("/rename") && ++renames === 3
+					? json(500, { result: "error", error: { code: "x" } })
+					: drive.request(req),
+			),
+		);
+		await expect(flaky.rename("Note.md", "note.md")).rejects.toThrow(
+			/server error/,
+		);
+		expect((await backend.list("")).map((e) => e.path)).toEqual(["Note.md"]);
+	});
 
 	it("uploads with the mtime in seconds and the right conflict mode", async () => {
 		const { backend, drive } = fakeBackend();

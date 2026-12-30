@@ -7,15 +7,15 @@ import {
 	InvalidPathError,
 	joinPath,
 	matchesExpected,
-	NetworkError,
 	NotFoundError,
 	OtherBackendError,
 	type PreconditionOptions,
 	parentPath,
 	type WriteOptions,
 } from "../backend";
-import type { KDriveFile } from "./client";
+import { isValidEtag, type KDriveFile } from "./client";
 import type { KDriveConnection } from "./connection";
+import { KDriveBusyError } from "./errors";
 import { KDRIVE_ROOT_ID, type ResolvedFile } from "./resolver";
 
 /** Maps a kDrive file or directory to a backend entry at `path`. */
@@ -37,13 +37,7 @@ export function toEntry(path: string, file: KDriveFile): Entry {
 	return entry;
 }
 
-/**
- * Thrown when an item on kDrive is not in a final state (e.g. still
- * uploading, or an unknown status). Hiding it would look like a remote
- * deletion, so the sync must be retried later instead. It is a
- * {@link NetworkError}, so the engine treats it as transient.
- */
-export class KDriveBusyError extends NetworkError {}
+export { KDriveBusyError };
 
 function isTrashed(file: KDriveFile): boolean {
 	return file.status === "trashed" || file.status === "trash_inherited";
@@ -74,9 +68,19 @@ interface Located {
  * folder. kDrive stores modification times in whole seconds.
  *
  * Writes use the single-request upload endpoint, so files are limited to
- * `KDRIVE_MAX_UPLOAD_BYTES` (1 GB). Preconditions are checked with a
- * fresh listing right before each mutation; create-only writes additionally
- * use the API's `conflict=error`, so they never overwrite.
+ * `KDRIVE_MAX_UPLOAD_BYTES` (1 GB). `read` and `write` hold the whole file
+ * in memory (through `requestUrl`), which can fail on mobile well below
+ * that limit.
+ *
+ * Preconditions are checked with a fresh listing right before each
+ * mutation. In addition, kDrive enforces them server-side where it can:
+ * create-only writes use `conflict=error`, so they never overwrite, and
+ * overwrites with a snapshot replace the checked file by id with
+ * `If-Match: <etag>`, so a concurrent remote edit is rejected. Residual
+ * races: an overwrite of a file without an ETag, and `rename`/`delete`
+ * preconditions (these endpoints have no `If-Match`), are check-then-act; a
+ * remote change in between is replaced or moved (deletes go to the kDrive
+ * trash and overwrites keep a version, so both can be recovered).
  */
 export class KDriveBackend implements Backend {
 	readonly mtimePrecisionMs = 1000;
@@ -276,13 +280,20 @@ export class KDriveBackend implements Backend {
 		const name = baseName(drivePath);
 		checkCaseClash(path, located.siblings, name);
 		const { client, resolver } = this.connection;
+		const lastModifiedAt = Math.floor(options.mtime / 1000);
+		// With a snapshot, replace exactly the checked file and let kDrive
+		// reject the upload (HTTP 412) if it changed since the listing.
+		const guarded =
+			file !== null && options.expected != null && isValidEtag(file.etag);
 		let uploaded = await client.upload(
-			{
-				directoryId: located.parentId,
-				fileName: name,
-				conflict: options.expected === null ? "error" : "version",
-				lastModifiedAt: Math.floor(options.mtime / 1000),
-			},
+			guarded
+				? { fileId: file.id, ifMatch: file.etag ?? "", lastModifiedAt }
+				: {
+						directoryId: located.parentId,
+						fileName: name,
+						conflict: options.expected === null ? "error" : "version",
+						lastModifiedAt,
+					},
 			data,
 		);
 		if (!uploaded.hash) {
@@ -378,13 +389,6 @@ export class KDriveBackend implements Backend {
 		try {
 			await this.connection.client.trash(file.id);
 		} catch (error) {
-			if (error instanceof ConflictError) {
-				// kDrive refuses to trash an item that is still uploading.
-				throw new KDriveBusyError(
-					`"${path}" on kDrive is busy; try again later.`,
-					{ cause: error },
-				);
-			}
 			if (!(error instanceof NotFoundError)) {
 				throw error;
 			}
@@ -411,7 +415,13 @@ export class KDriveBackend implements Backend {
 				throw error;
 			}
 			await client.rename(file.id, `${name}.syncwell-${Date.now()}.tmp`);
-			await client.rename(file.id, name);
+			try {
+				await client.rename(file.id, name);
+			} catch (second) {
+				// Restore the original name rather than leave the temporary one.
+				await client.rename(file.id, file.name).catch(() => undefined);
+				throw second;
+			}
 		}
 	}
 

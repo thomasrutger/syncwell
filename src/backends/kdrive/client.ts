@@ -7,6 +7,7 @@ import {
 	OtherBackendError,
 	RateLimitError,
 } from "../backend";
+import { KDriveBusyError } from "./errors";
 
 export const KDRIVE_API_BASE = "https://api.infomaniak.com";
 
@@ -58,10 +59,15 @@ export interface KDriveFile {
 	parent_id?: number;
 	/** Content hash (e.g. `xxh3:...`), requested with `with=hash`; null while not computed. */
 	hash?: string | null;
+	/**
+	 * Entity tag of the current content, requested with `with=etag`. Only
+	 * used as an upload precondition (`If-Match`), never as a revision.
+	 */
+	etag?: string | null;
 }
 
 /** Extra fields requested for every file or directory. */
-const FILE_FIELDS = "hash";
+const FILE_FIELDS = "hash,etag";
 
 export type Query = Record<string, string | number | undefined>;
 
@@ -80,7 +86,8 @@ const MAX_REDIRECTS = 5;
 /** What the upload endpoint does when the name already exists. */
 export type UploadConflict = "error" | "version";
 
-export interface UploadParams {
+/** Upload by name into a directory. */
+export interface UploadByName {
 	directoryId: number;
 	fileName: string;
 	/** `error` never overwrites; `version` replaces the existing content. */
@@ -89,11 +96,39 @@ export interface UploadParams {
 	lastModifiedAt: number;
 }
 
+/** Replace the content of an existing file, identified by id. */
+export interface UploadById {
+	fileId: number;
+	/**
+	 * ETag the file must still have; otherwise kDrive rejects the upload
+	 * with HTTP 412 ({@link ConflictError}).
+	 */
+	ifMatch?: string;
+	/** Modification time to record, in seconds since the Unix epoch. */
+	lastModifiedAt: number;
+}
+
+export type UploadParams = UploadByName | UploadById;
+
+/** Whether `etag` is a value kDrive accepts in `If-Match`. */
+export function isValidEtag(etag: string | null | undefined): etag is string {
+	return typeof etag === "string" && /^[a-fA-F0-9]{16,32}$/.test(etag);
+}
+
+/** kDrive error codes for items that are temporarily locked or busy. */
+const BUSY_CODES = new Set([
+	"lock_error",
+	"still_uploading_error",
+	"upload_not_terminated_error",
+	"upload_by_another_user_not_terminated_error",
+]);
+
 interface SendOptions {
 	query?: Query;
 	json?: unknown;
 	body?: ArrayBuffer;
 	contentType?: string;
+	headers?: Record<string, string>;
 }
 
 export interface KDriveClientOptions {
@@ -204,33 +239,48 @@ export class KDriveClient {
 	/**
 	 * Uploads a file in a single request (at most
 	 * {@link KDRIVE_MAX_UPLOAD_BYTES}) and returns it.
-	 * @throws ConflictError if the name exists and `conflict` is `error`.
+	 * @throws ConflictError if the name exists and `conflict` is `error`, or
+	 *   the file no longer matches `ifMatch`.
 	 */
 	upload(params: UploadParams, data: ArrayBuffer): Promise<KDriveFile> {
 		if (data.byteLength > KDRIVE_MAX_UPLOAD_BYTES) {
 			return Promise.reject(
 				new OtherBackendError(
-					`"${params.fileName}" is larger than 1 GB, which kDrive uploads do not support yet.`,
+					"Files larger than 1 GB cannot be uploaded to kDrive yet.",
 				),
 			);
 		}
+		const target: Query =
+			"fileId" in params
+				? { file_id: params.fileId }
+				: {
+						directory_id: params.directoryId,
+						file_name: params.fileName,
+						conflict: params.conflict,
+					};
+		const headers: Record<string, string> = {};
+		if ("fileId" in params && params.ifMatch !== undefined) {
+			headers["If-Match"] = params.ifMatch;
+		}
 		return this.call<KDriveFile>("POST", `/3/drive/${this.driveId}/upload`, {
 			query: {
-				directory_id: params.directoryId,
-				file_name: params.fileName,
+				...target,
 				total_size: data.byteLength,
-				conflict: params.conflict,
 				last_modified_at: params.lastModifiedAt,
 				with: FILE_FIELDS,
 			},
 			body: data,
 			contentType: "application/octet-stream",
+			headers,
 		});
 	}
 
 	/**
-	 * Downloads a file's content, following redirects to the download host.
-	 * The token is only sent to the API host.
+	 * Downloads a file's content. kDrive answers with a redirect to its own
+	 * download host. Obsidian's `requestUrl` follows it itself (whether the
+	 * platform forwards the token there is up to Electron/Capacitor; the
+	 * target is Infomaniak either way). Transports that surface the 3xx are
+	 * followed here, without the token. The whole file is held in memory.
 	 */
 	async download(fileId: number): Promise<ArrayBuffer> {
 		const path = `/2/drive/${this.driveId}/files/${fileId}/download`;
@@ -333,8 +383,10 @@ export class KDriveClient {
 		path: string,
 		options: SendOptions,
 	): Promise<HttpResponse> {
-		const headers: Record<string, string> = {};
-		// Never leak the token to another host (e.g. a download redirect).
+		const headers: Record<string, string> = { ...options.headers };
+		// Obsidian's requestUrl follows redirects itself, so this guard only
+		// applies to transports that surface the 3xx (e.g. tests); with
+		// requestUrl the redirect target is Infomaniak's own download host.
 		if (new URL(url).origin === new URL(this.baseUrl).origin) {
 			headers.Authorization = `Bearer ${this.token}`;
 		}
@@ -430,6 +482,11 @@ function toBackendError(
 	const description = envelope?.error?.description;
 	const detail = [code, description].filter(Boolean).join(": ");
 	const suffix = `(HTTP ${status} on ${method} ${path}${detail ? `; ${detail}` : ""})`;
+	if (code !== undefined && BUSY_CODES.has(code)) {
+		return new KDriveBusyError(
+			`The item on kDrive is locked or still uploading; try again later ${suffix}`,
+		);
+	}
 	if (status === 401) {
 		return new AuthError(
 			`kDrive rejected the API token: it is invalid or has expired. Create a new token with the kDrive scope in the Infomaniak Manager. ${suffix}`,
