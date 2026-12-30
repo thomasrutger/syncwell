@@ -213,7 +213,7 @@ function toBackendError(
 	}
 	if (status === 403) {
 		return new AuthError(
-			`kDrive denied access: check that the API token has the kDrive scope and that your account can access this drive. ${suffix}`,
+			`kDrive denied access (${code ?? "forbidden"}): check that the API token has the kDrive scope and that your account has permission for this drive and folder. ${suffix}`,
 		);
 	}
 	if (status === 404) {

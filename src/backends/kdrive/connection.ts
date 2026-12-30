@@ -1,4 +1,4 @@
-import { NotFoundError } from "../backend";
+import { NotFoundError, normalisePath } from "../backend";
 import { KDriveClient, type RequestFn } from "./client";
 import { type KDriveConfig, normaliseConfig } from "./config";
 import { PathResolver, type ResolvedFile } from "./resolver";
@@ -34,17 +34,22 @@ export class KDriveConnection {
 		this.resolver = new PathResolver(this.client);
 	}
 
-	/** Converts a vault-relative path to a drive-relative path. */
+	/**
+	 * Converts a vault-relative path to a drive-relative path inside the
+	 * remote folder.
+	 * @throws InvalidPathError if the path contains `..`.
+	 */
 	drivePath(vaultPath: string): string {
+		const path = normalisePath(vaultPath);
 		const root = this.config.remoteFolder;
-		if (vaultPath === "") {
+		if (path === "") {
 			return root;
 		}
-		return root === "" ? vaultPath : `${root}/${vaultPath}`;
+		return root === "" ? path : `${root}/${path}`;
 	}
 
 	/** Resolves a normalised vault-relative path to a kDrive file. */
-	resolve(vaultPath: string): Promise<ResolvedFile | null> {
+	async resolve(vaultPath: string): Promise<ResolvedFile | null> {
 		return this.resolver.resolve(this.drivePath(vaultPath));
 	}
 

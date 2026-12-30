@@ -25,6 +25,7 @@ const ok = (data: unknown, extra = {}) =>
 /** Fake kDrive serving a directory tree keyed by parent id. */
 function fakeDrive(
 	tree: Record<number, { id: number; name: string; type: string }[]>,
+	createHook?: (parent: number, name: string) => HttpResponse | undefined,
 ) {
 	const requests: HttpRequest[] = [];
 	let nextId = 100;
@@ -44,12 +45,13 @@ function fakeDrive(
 		}
 		m = url.pathname.match(/^\/3\/drive\/42\/files\/(\d+)\/directory$/);
 		if (m && req.method === "POST") {
-			const dir = {
-				id: nextId++,
-				name: JSON.parse(String(req.body)).name,
-				type: "dir",
-			};
 			const parent = Number(m[1]);
+			const name: string = JSON.parse(String(req.body)).name;
+			const hooked = createHook?.(parent, name);
+			if (hooked) {
+				return hooked;
+			}
+			const dir = { id: nextId++, name, type: "dir" };
 			tree[parent] = [...(tree[parent] ?? []), dir];
 			return ok(dir);
 		}
@@ -71,7 +73,9 @@ const config = {
 	remoteFolder: "/Private/notes/",
 };
 
-const sampleTree = () => ({
+type Tree = Record<number, { id: number; name: string; type: string }[]>;
+
+const sampleTree = (): Tree => ({
 	1: [
 		{ id: 3, name: "Common documents", type: "dir" },
 		{ id: 4, name: "Shared", type: "dir" },
@@ -112,9 +116,11 @@ describe("KDriveClient", () => {
 
 	it.each([
 		[401, AuthError, /invalid or has expired/],
-		[403, AuthError, /kDrive scope/],
+		[403, AuthError, /denied access \(x\).*kDrive scope.*permission/],
 		[404, NotFoundError, /Not found/],
 		[409, ConflictError, /Conflict/],
+		[500, NetworkError, /server error/],
+		[502, NetworkError, /server error/],
 		[503, NetworkError, /server error/],
 		[400, OtherBackendError, /failed/],
 	])("maps HTTP %i to the right error", async (status, type, message) => {
@@ -275,5 +281,77 @@ describe("KDriveConnection", () => {
 			],
 		]);
 		expect(await conn.resolve("")).toEqual({ id: 101, kind: "folder" });
+	});
+
+	it("rejects vault paths that escape the remote folder", async () => {
+		const conn = new KDriveConnection(config, fakeDrive(sampleTree()).request);
+		expect(() => conn.drivePath("../a.txt")).toThrow(InvalidPathError);
+		await expect(conn.resolve("x/../../a.txt")).rejects.toBeInstanceOf(
+			InvalidPathError,
+		);
+		expect(conn.drivePath("/sub//Note.md")).toBe("Private/notes/sub/Note.md");
+	});
+
+	it("drops stale children and their subtrees when a folder is re-listed", async () => {
+		const drive = fakeDrive({
+			...sampleTree(),
+			11: [
+				{ id: 20, name: "Note.md", type: "file" },
+				{ id: 30, name: "sub", type: "dir" },
+			],
+			30: [{ id: 31, name: "deep.md", type: "file" }],
+		});
+		const conn = new KDriveConnection(config, drive.request);
+		expect(await conn.resolve("sub/deep.md")).toEqual({ id: 31, kind: "file" });
+		drive.tree[11] = [{ id: 40, name: "sub", type: "dir" }];
+		expect(await conn.resolve("other.md")).toBeNull();
+		expect(await conn.resolve("Note.md")).toBeNull();
+		drive.tree[40] = [];
+		expect(await conn.resolve("sub")).toEqual({ id: 40, kind: "folder" });
+		expect(await conn.resolve("sub/deep.md")).toBeNull();
+	});
+
+	it("rejects names that collide after NFC normalisation", async () => {
+		const drive = fakeDrive({
+			...sampleTree(),
+			11: [
+				{ id: 20, name: "caf\u00e9.md", type: "file" },
+				{ id: 21, name: "cafe\u0301.md", type: "file" },
+				{ id: 22, name: "ok.md", type: "file" },
+			],
+		});
+		const conn = new KDriveConnection(config, drive.request);
+		await expect(conn.resolve("caf\u00e9.md")).rejects.toBeInstanceOf(
+			ConflictError,
+		);
+		expect(await conn.resolve("ok.md")).toEqual({ id: 22, kind: "file" });
+	});
+
+	it("recovers when a folder was created concurrently", async () => {
+		const tree = sampleTree();
+		const drive = fakeDrive(tree, (parent, name) => {
+			tree[parent] = [...(tree[parent] ?? []), { id: 77, name, type: "dir" }];
+			return json(409, { result: "error", error: { code: "conflict" } });
+		});
+		const conn = new KDriveConnection(
+			{ ...config, remoteFolder: "Private/new" },
+			drive.request,
+		);
+		await conn.checkConnection({ createFolder: true });
+		expect(await conn.resolve("")).toEqual({ id: 77, kind: "folder" });
+	});
+
+	it("names a case-variant clash when folder creation conflicts", async () => {
+		const tree = sampleTree();
+		const drive = fakeDrive(tree, () =>
+			json(409, { result: "error", error: { code: "conflict" } }),
+		);
+		const conn = new KDriveConnection(
+			{ ...config, remoteFolder: "Private/Notes" },
+			drive.request,
+		);
+		await expect(conn.checkConnection({ createFolder: true })).rejects.toThrow(
+			/"notes" already exists and differs only in case/,
+		);
 	});
 });
