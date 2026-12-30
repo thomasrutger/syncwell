@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Entry } from "../backends/backend";
-import {
-	fileChanged,
-	type PlanAction,
-	type PlanInput,
-	planSync,
-	sameContent,
-} from "./plan";
+import { fileChanged, type PlanAction, type PlanInput, planSync } from "./plan";
 import { type SyncedFile, snapshotOf } from "./state";
 
 const file = (path: string, extra: Partial<Entry> = {}): Entry => ({
@@ -57,7 +51,7 @@ const summary = (actions: PlanAction[]): string[] =>
 			case "download":
 				return `${a.type} ${a.path} (${a.reason})`;
 			case "conflict":
-				return `conflict ${a.path} (${a.reason}, copy ${a.copySide})`;
+				return `conflict ${a.path} (${a.reason}, copy ${a.copySide}${a.mayBeIdentical ? ", maybe identical" : ""})`;
 			default:
 				return `${a.type} ${a.path}`;
 		}
@@ -185,39 +179,39 @@ describe("planSync: first sync and new files", () => {
 			"link a.md",
 		],
 		[
-			"different hashes",
+			"same size, different hashes",
 			file("a.md", { hash: "sha256:1" }),
 			file("a.md", { hash: "sha256:2" }),
 			"conflict a.md (first-sync, copy local)",
 		],
 		[
-			"different size",
+			"different size, same mtime",
 			file("a.md", { size: 1 }),
 			file("a.md", { size: 2 }),
 			"conflict a.md (first-sync, copy local)",
 		],
 		[
-			"mtime within coarser precision",
+			"same size and mtime: only a hint",
 			file("a.md", { mtime: 5999 }),
 			file("a.md", { mtime: 5000 }),
-			"link a.md",
+			"conflict a.md (first-sync, copy local, maybe identical)",
 		],
 		[
-			"mtime beyond precision (uncertain)",
+			"same size, other mtime",
 			file("a.md", { mtime: 6000 }),
 			file("a.md", { mtime: 5000 }),
-			"conflict a.md (first-sync, copy local)",
+			"conflict a.md (first-sync, copy local, maybe identical)",
 		],
 		[
-			"hashes of different algorithms fall back to mtime",
+			"hashes of different algorithms",
 			file("a.md", { hash: "md5:1" }),
 			file("a.md", { hash: "sha256:2" }),
-			"link a.md",
+			"conflict a.md (first-sync, copy local, maybe identical)",
 		],
 		[
 			"revisions are not compared across sides",
-			file("a.md", { revision: "x" }),
-			file("a.md", { revision: "y" }),
+			file("a.md", { revision: "x", hash: "sha256:1" }),
+			file("a.md", { revision: "y", hash: "sha256:1" }),
 			"link a.md",
 		],
 	];
@@ -277,14 +271,6 @@ describe("planSync: change detection", () => {
 		const remote = file("n.md", { mtime: 5000 });
 		const state = { "n.md": synced(local, file("n.md", { mtime: 5999 })) };
 		expect(plan([local], [remote], state)).toEqual([]);
-	});
-
-	it("sameContent uses the coarser precision of both sides", () => {
-		const a = file("a", { mtime: 1000 });
-		const b = file("a", { mtime: 2500 });
-		expect(sameContent(a, b, 1, 2000)).toBe(true);
-		expect(sameContent(a, b, 2000, 1)).toBe(true);
-		expect(sameContent(a, b, 1, 1000)).toBe(false);
 	});
 });
 
@@ -398,9 +384,14 @@ describe("planSync: case and Unicode", () => {
 	});
 
 	it("keeps the local name when no state says which side renamed", () => {
-		expect(summary(plan([file("Note.md")], [file("note.md")]))).toEqual([
+		const h = { hash: "sha256:1" };
+		expect(summary(plan([file("Note.md", h)], [file("note.md", h)]))).toEqual([
 			"rename remote note.md -> Note.md",
 			"link Note.md",
+		]);
+		expect(summary(plan([file("Note.md")], [file("note.md")]))).toEqual([
+			"rename remote note.md -> Note.md",
+			"conflict Note.md (first-sync, copy local, maybe identical)",
 		]);
 	});
 

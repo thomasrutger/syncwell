@@ -19,12 +19,13 @@
  * | changed   | deleted   | re-upload the local version             |
  *
  * Without a state record (first sync, or a new file) a file on one side is
- * copied to the other; a file on both sides is linked when its content is
- * known to be identical (see {@link sameContent}) and is a keep-both conflict
- * otherwise, including when equality is uncertain. Two independent edits are
- * only linked when their hashes are equal: equal size and mtime say nothing
- * about two edits. Nothing is ever overwritten or deleted on a guess, and
- * every delete goes to the trash.
+ * copied to the other. A file on both sides without a record, like a file
+ * changed on both sides, is linked only when both have comparable, equal
+ * hashes ({@link equalHashes}); otherwise it is a keep-both conflict. Equal
+ * size and mtime prove nothing (an old copy or two quick edits can match),
+ * so such conflicts only carry `mayBeIdentical` and the executor compares
+ * the bytes. Nothing is ever overwritten or deleted on a guess, and every
+ * delete goes to the trash.
  *
  * Folders are not recorded in the state. A folder that exists on one side
  * only is created on the other side, unless the state shows it was synced
@@ -186,8 +187,9 @@ export interface ConflictAction {
 	remote: Entry | null;
 	/**
 	 * Both are files of equal size without comparable hashes, so the content
-	 * may be identical: the executor may compare the bytes and record a link
-	 * instead of keeping both.
+	 * may be identical (mtimes are ignored; they are only a hint). The
+	 * executor should compare the bytes and record a link when they are
+	 * equal, and keep both otherwise.
 	 */
 	mayBeIdentical: boolean;
 }
@@ -262,28 +264,8 @@ export function fileChanged(
 }
 
 /**
- * Whether a local and a remote file are known to hold the same content: same
- * size and, when both have a hash of the same algorithm, the same hash, else
- * mtimes equal within the coarser precision. `false` means different or
- * uncertain.
- */
-export function sameContent(
-	local: Entry,
-	remote: Entry,
-	localMtimePrecisionMs: number,
-	remoteMtimePrecisionMs: number,
-): boolean {
-	if (local.size !== remote.size) return false;
-	if (comparableHashes(local.hash, remote.hash)) {
-		return local.hash === remote.hash;
-	}
-	const tolerance = Math.max(1, localMtimePrecisionMs, remoteMtimePrecisionMs);
-	return Math.abs(local.mtime - remote.mtime) < tolerance;
-}
-
-/**
- * Whether two files both carry comparable hashes that are equal. The only
- * proof of equality for two files that both changed since the last sync.
+ * Whether a local and a remote file both carry comparable hashes that are
+ * equal: the only content equality the planner trusts.
  */
 export function equalHashes(local: Entry, remote: Entry): boolean {
 	return (
@@ -700,7 +682,7 @@ class Planner {
 	): PlanAction | undefined {
 		if (!state) {
 			if (local && remote) {
-				return this.same(local, remote)
+				return equalHashes(local, remote)
 					? { type: "link", path, local, remote }
 					: conflictAction(path, "first-sync", "local", local, remote);
 			}
@@ -736,15 +718,6 @@ class Planner {
 				: deleteAction("remote", remote);
 		}
 		return undefined;
-	}
-
-	private same(local: Entry, remote: Entry): boolean {
-		return sameContent(
-			local,
-			remote,
-			this.precision.local,
-			this.precision.remote,
-		);
 	}
 
 	private kindMismatch(path: string, local: Entry, remote: Entry): void {
