@@ -4,6 +4,7 @@ import {
 	InvalidPathError,
 	listTree,
 	NotFoundError,
+	OtherBackendError,
 	RateLimitError,
 } from "../backend";
 import { runBackendContractTests } from "../contract.test-helpers";
@@ -756,4 +757,17 @@ describe("KDriveClient pagination", () => {
 		await expect(client.listChildren(5)).rejects.toThrow(/same page cursor/);
 		expect(calls).toBe(2);
 	});
+
+	it.each([null, undefined, "", 42])(
+		"rejects more items without a usable cursor (%s)",
+		async (cursor) => {
+			const client = new KDriveClient("42", "secret", async () =>
+				ok([{ id: 1 }], { has_more: true, cursor }),
+			);
+			await expect(client.listChildren(5)).rejects.toBeInstanceOf(
+				OtherBackendError,
+			);
+			await expect(client.listDescendants(5)).rejects.toThrow(/page cursor/);
+		},
+	);
 });

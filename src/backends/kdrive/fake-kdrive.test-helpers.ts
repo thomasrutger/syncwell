@@ -299,6 +299,20 @@ export class FakeKDrive {
 		}
 	}
 
+	/** Drive paths of the items moved to the trash themselves, sorted. */
+	trashed(): string[] {
+		const pathOf = (node: Node): string => {
+			const parent = this.nodes.get(node.parent);
+			return parent && parent.id !== 1
+				? `${pathOf(parent)}/${node.name}`
+				: node.name;
+		};
+		return [...this.nodes.values()]
+			.filter((n) => n.trashed)
+			.map(pathOf)
+			.sort();
+	}
+
 	/** Changes a file's content as another client would. */
 	edit(id: number, text: string): void {
 		const node = this.nodes.get(id);
