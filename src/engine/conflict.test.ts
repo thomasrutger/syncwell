@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { type Backend, ConflictError } from "../backends/backend";
 import { MemoryBackend } from "../backends/memory/memory-backend";
-import { conflictCopyName, createConflictResolver } from "./conflict";
+import {
+	conflictCopyName,
+	createConflictResolver,
+	MAX_NAME_BYTES,
+} from "./conflict";
 import { type StatePersistence, SyncState } from "./state";
 import { SyncEngine } from "./sync";
 
@@ -76,6 +80,31 @@ describe("conflictCopyName", () => {
 		);
 		expect(conflictCopyName("v1.2", "Mac", DATE, "folder")).toBe(
 			"v1.2.conflict-Mac-2026-12-30",
+		);
+	});
+
+	it("fits in 255 UTF-8 bytes without splitting characters", () => {
+		const utf8 = (s: string) => new TextEncoder().encode(s).byteLength;
+		const ascii = conflictCopyName(
+			`${"a".repeat(250)}.md`,
+			"Mac",
+			DATE,
+			"file",
+			2,
+		);
+		expect(utf8(ascii)).toBe(MAX_NAME_BYTES);
+		expect(ascii.endsWith(".conflict-Mac-2026-12-30-2.md")).toBe(true);
+
+		// 4-byte emoji (surrogate pairs): no lone surrogate may remain.
+		const emoji = conflictCopyName(`${"😀".repeat(70)}.md`, "Mac", DATE);
+		expect(utf8(emoji)).toBeLessThanOrEqual(MAX_NAME_BYTES);
+		expect(emoji).toMatch(/^(😀)+\.conflict-Mac-2026-12-30\.md$/u);
+		expect(emoji).not.toMatch(/\p{Surrogate}/u);
+
+		const longExt = conflictCopyName(`a.${"x".repeat(300)}`, "Mac", DATE);
+		expect(utf8(longExt)).toBeLessThanOrEqual(MAX_NAME_BYTES);
+		expect(conflictCopyName("note.md", "Mac", DATE)).toBe(
+			"note.conflict-Mac-2026-12-30.md",
 		);
 	});
 });
@@ -193,41 +222,57 @@ describe("createConflictResolver", () => {
 		expect((await engine.sync()).plan).toEqual([]);
 	});
 
-	it("never loses a version when replacing the original fails", async () => {
+	it.each([
+		["the local replace of the original", "local"],
+		["every remote write", "remote"],
+	] as const)("reuses its copy when %s fails for 3 syncs", async (_, side) => {
 		const { local, remote, state, engine } = await setup("Mac");
 		await put(local, "a.md", "A");
 		await syncClean(engine);
 		await put(local, "a.md", "local edit");
 		await put(remote, "a.md", "remote edit");
 		const before = state.get("a.md");
-		const write = local.write.bind(local);
-		local.write = async (path, data, options) => {
-			if (path === "a.md") throw new ConflictError("edited meanwhile");
+		const backend = side === "local" ? local : remote;
+		const write = backend.write.bind(backend);
+		backend.write = async (path, data, options) => {
+			if (side === "remote" || path === "a.md") {
+				throw new ConflictError("edited meanwhile");
+			}
 			return write(path, data, options);
 		};
 
-		const { execution } = await engine.sync();
+		for (let i = 0; i < 3; i++) {
+			const { execution } = await engine.sync();
+			expect(execution?.failed.length).toBeGreaterThan(0);
+			expect(state.get("a.md")).toEqual(before);
+			expect((await contents(local))["a.md"]).toBe("local edit");
+			expect((await contents(remote))["a.md"]).toBe("remote edit");
+		}
+		backend.write = write;
+		const execution = await syncClean(engine);
 
-		expect(execution?.failed).toEqual([
-			expect.objectContaining({ reason: "changed" }),
+		const copy = "a.conflict-Mac-2026-12-30.md";
+		expect(execution?.conflictCopies).toEqual([copy]);
+		const expected = { "a.md": "remote edit", [copy]: "local edit" };
+		expect(await contents(local)).toEqual(expected);
+		expect(await contents(remote)).toEqual(expected);
+		expect((await engine.sync()).plan).toEqual([]);
+	});
+
+	it("does not reuse a copy name holding other bytes", async () => {
+		const { local, remote, engine } = await setup("Mac");
+		await put(local, "a.md", "local");
+		await put(remote, "a.md", "remote");
+		await put(local, "a.conflict-Mac-2026-12-30.md", "older");
+
+		const execution = await syncClean(engine);
+
+		expect(execution?.conflictCopies).toEqual([
+			"a.conflict-Mac-2026-12-30-2.md",
 		]);
-		expect(execution?.conflictCopies).toEqual([]);
-		expect(state.get("a.md")).toEqual(before);
-		expect((await contents(local))["a.md"]).toBe("local edit");
-		expect((await contents(remote))["a.md"]).toBe("remote edit");
 		expect((await contents(remote))["a.conflict-Mac-2026-12-30.md"]).toBe(
-			"local edit",
+			"older",
 		);
-
-		// The next sync retries; both versions survive, plus the extra copy.
-		local.write = write;
-		await syncClean(engine);
-		const after = await contents(local);
-		expect(after["a.md"]).toBe("remote edit");
-		expect(Object.values(after).filter((v) => v === "local edit")).toHaveLength(
-			2,
-		);
-		expect(await contents(remote)).toEqual(after);
 	});
 
 	it("does not record a file that changed while it was read", async () => {

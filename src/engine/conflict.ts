@@ -68,10 +68,15 @@ export function createConflictResolver(
 	};
 }
 
+/** Longest file or folder name, in UTF-8 bytes, most storage accepts. */
+export const MAX_NAME_BYTES = 255;
+
 /**
  * The conflict copy name for `name` (a file or folder name, not a path),
  * e.g. `note.md` -> `note.conflict-Mac-2026-12-30.md`. Folders and names
  * without an extension get the suffix at the end. `n > 1` adds `-<n>`.
+ * The stem is shortened, never splitting a character, so the name fits in
+ * {@link MAX_NAME_BYTES} UTF-8 bytes.
  */
 export function conflictCopyName(
 	name: string,
@@ -81,10 +86,25 @@ export function conflictCopyName(
 	n = 1,
 ): string {
 	const dot = kind === "file" ? name.lastIndexOf(".") : -1;
-	const [stem, ext] =
+	let [stem, ext] =
 		dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
-	const suffix = n > 1 ? `-${n}` : "";
-	return `${stem}.conflict-${device}-${date}${suffix}${ext}`;
+	const tag = `.conflict-${device}-${date}${n > 1 ? `-${n}` : ""}`;
+	if (utf8Length(tag + ext) >= MAX_NAME_BYTES) {
+		// An absurdly long extension: shorten it with the stem instead.
+		[stem, ext] = [name, ""];
+	}
+	let room = MAX_NAME_BYTES - utf8Length(tag + ext);
+	let kept = "";
+	for (const char of stem) {
+		room -= utf8Length(char);
+		if (room < 0) break;
+		kept += char;
+	}
+	return `${kept}${tag}${ext}`;
+}
+
+function utf8Length(text: string): number {
+	return new TextEncoder().encode(text).byteLength;
 }
 
 /** `YYYY-MM-DD` in local time. */
@@ -172,13 +192,15 @@ class Resolution {
 				updates: [this.record(path, copySide, copy.entry, kept.entry)],
 			};
 		}
-		const copyPath = await this.uniqueName(
-			parentPath(path),
-			baseName(path),
-			"file",
-		);
-		const copyHere = await this.write(copySide, copyPath, copy, null);
-		const copyThere = await this.write(otherSideName, copyPath, copy, null);
+		const slot = await this.copyTarget(parentPath(path), baseName(path), copy);
+		const copyPath = slot.path;
+		// Reuse a copy an earlier, interrupted attempt already wrote.
+		const copyHere =
+			slot.reuse[copySide] ??
+			(await this.write(copySide, copyPath, copy, null));
+		const copyThere =
+			slot.reuse[otherSideName] ??
+			(await this.write(otherSideName, copyPath, copy, null));
 		// The copy exists on both sides; only now replace the original.
 		const replaced = await this.write(
 			copySide,
@@ -293,6 +315,27 @@ class Resolution {
 		return { type: "set", path, file };
 	}
 
+	/** Entries in `parent` on each side, by {@link pathKey}. */
+	private async listParent(
+		parent: string,
+	): Promise<Record<Side, Map<string, Entry>>> {
+		const result: Record<Side, Map<string, Entry>> = {
+			local: new Map(),
+			remote: new Map(),
+		};
+		for (const side of ["local", "remote"] as const) {
+			let entries: Entry[];
+			try {
+				entries = await this.backends[side].list(parent);
+			} catch (error) {
+				if (error instanceof NotFoundError) continue;
+				throw error;
+			}
+			for (const entry of entries) result[side].set(pathKey(entry.path), entry);
+		}
+		return result;
+	}
+
 	/**
 	 * A conflict copy path in `parent` whose name exists on neither side,
 	 * compared case-insensitively.
@@ -302,25 +345,75 @@ class Resolution {
 		name: string,
 		kind: "file" | "folder",
 	): Promise<string> {
-		const taken = new Set<string>();
-		for (const backend of Object.values(this.backends)) {
-			let entries: Entry[];
-			try {
-				entries = await backend.list(parent);
-			} catch (error) {
-				if (error instanceof NotFoundError) continue;
-				throw error;
-			}
-			for (const entry of entries) taken.add(pathKey(entry.path));
-		}
+		const listed = await this.listParent(parent);
 		for (let n = 1; ; n++) {
 			const path = childPath(
 				parent,
 				conflictCopyName(name, this.device, this.date, kind, n),
 			);
-			if (!taken.has(pathKey(path)) && !this.context.state.get(path)) {
+			const key = pathKey(path);
+			if (
+				!listed.local.has(key) &&
+				!listed.remote.has(key) &&
+				!this.context.state.get(path)
+			) {
 				return path;
 			}
 		}
+	}
+
+	/**
+	 * Where to keep `copy`: the first of this device's conflict copy names
+	 * for today (`-2`, `-3`, ...) that either holds exactly these bytes on
+	 * every side where it exists (left by an interrupted attempt; `reuse`
+	 * then has those entries), or exists on neither side.
+	 */
+	private async copyTarget(
+		parent: string,
+		name: string,
+		copy: ReadFile,
+	): Promise<{ path: string; reuse: Record<Side, Entry | null> }> {
+		const listed = await this.listParent(parent);
+		for (let n = 1; ; n++) {
+			const path = childPath(
+				parent,
+				conflictCopyName(name, this.device, this.date, "file", n),
+			);
+			const key = pathKey(path);
+			const found = {
+				local: listed.local.get(key) ?? null,
+				remote: listed.remote.get(key) ?? null,
+			};
+			if (!found.local && !found.remote) {
+				if (!this.context.state.get(path)) {
+					return { path, reuse: found };
+				}
+			} else if (await this.holdsCopy(path, found, copy)) {
+				return { path, reuse: found };
+			}
+		}
+	}
+
+	/** Whether every entry found at `path` is a file with `copy`'s bytes. */
+	private async holdsCopy(
+		path: string,
+		found: Record<Side, Entry | null>,
+		copy: ReadFile,
+	): Promise<boolean> {
+		for (const side of ["local", "remote"] as const) {
+			const entry = found[side];
+			if (!entry) continue;
+			if (
+				entry.kind !== "file" ||
+				entry.path !== path ||
+				entry.size !== copy.data.byteLength
+			) {
+				return false;
+			}
+			const existing = await this.readFile(side, path);
+			if (!equalBytes(existing.data, copy.data)) return false;
+			found[side] = existing.entry;
+		}
+		return true;
 	}
 }
