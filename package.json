@@ -18,6 +18,9 @@
 	],
 	"author": "thomasrutger",
 	"license": "Apache-2.0",
+	"engines": {
+		"node": "^22.12.0 || ^24.0.0 || >=26.0.0"
+	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.6.12",
 		"@types/node": "^26.6.12",
