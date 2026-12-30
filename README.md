@@ -98,6 +98,7 @@ npm install
 npm run dev     # build and watch
 npm run build   # production build
 npm test        # run tests
+npm run lint    # lint and format check (Biome; `npm run format` fixes)
 ```
 
 To try a development build, link or copy the build output into a **test vault's** `.obsidian/plugins/syncwell/` folder and point the plugin at a **test folder** on your storage.

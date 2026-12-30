@@ -1,0 +1,10 @@
+{
+	"id": "syncwell",
+	"name": "Syncwell",
+	"version": "0.0.1",
+	"minAppVersion": "1.5.0",
+	"description": "Two-way vault sync with pluggable storage backends, starting with Infomaniak kDrive.",
+	"author": "thomasrutger",
+	"authorUrl": "https://github.com/thomasrutger",
+	"isDesktopOnly": false
+}
