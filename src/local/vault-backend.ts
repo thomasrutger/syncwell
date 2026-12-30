@@ -107,6 +107,9 @@ export class VaultBackend implements Backend {
 		);
 		const result: Entry[] = [];
 		const seen = new Set<string>();
+		const stale = [...this.rawPaths.keys()].filter(
+			(key) => key !== folder && parentPath(key) === folder,
+		);
 		for (const child of [...listed.folders, ...listed.files]) {
 			const raw = child.replace(/^\/+/, "");
 			const path = normalisePath(raw);
@@ -121,6 +124,8 @@ export class VaultBackend implements Backend {
 			seen.add(path);
 			if (raw !== path) {
 				this.rawPaths.set(path, raw);
+			} else {
+				this.rawPaths.delete(path);
 			}
 			const stat = await this.call(`stat ${path}`, () =>
 				this.adapter.stat(raw),
@@ -135,6 +140,11 @@ export class VaultBackend implements Backend {
 				throw new OtherBackendError(`Cannot stat listed entry: ${path}`);
 			}
 		}
+		for (const key of stale) {
+			if (!seen.has(key)) {
+				this.forget(key);
+			}
+		}
 		return result;
 	}
 
@@ -142,9 +152,17 @@ export class VaultBackend implements Backend {
 		if (path === "") {
 			return { path, kind: "folder", size: 0, mtime: 0 };
 		}
-		const stat = await this.call(`stat ${path}`, () =>
-			this.adapter.stat(this.resolve(path)),
-		);
+		const raw = this.resolve(path);
+		let stat = await this.call(`stat ${path}`, () => this.adapter.stat(raw));
+		if (!stat && raw !== path) {
+			// A remembered on-disk name may be stale (renamed outside Syncwell).
+			stat = await this.call(`stat ${path}`, () => this.adapter.stat(path));
+			if (stat) {
+				for (let p = path; p !== ""; p = parentPath(p)) {
+					this.forget(p);
+				}
+			}
+		}
 		return stat ? toEntry(path, stat) : null;
 	}
 
@@ -215,6 +233,8 @@ export class VaultBackend implements Backend {
 		if (from === to) {
 			return source;
 		}
+		const rawFrom = this.resolve(from);
+		const rawTo = this.resolve(to);
 		if (pathKey(from) === pathKey(to)) {
 			// Case-only rename: on case-insensitive storage `to` resolves to
 			// `from`, so only a case-sensitive match is a real conflict, and
@@ -227,14 +247,13 @@ export class VaultBackend implements Backend {
 				throw new ConflictError(`Already exists: ${to}`);
 			}
 			const temp = `${to}.syncwell-${Date.now().toString(36)}.tmp`;
-			const rawFrom = this.resolve(from);
 			const rawTemp = this.resolve(temp);
 			await this.call(`rename ${from}`, () =>
 				this.adapter.rename(rawFrom, rawTemp),
 			);
 			try {
 				await this.call(`rename ${from}`, () =>
-					this.adapter.rename(rawTemp, this.resolve(to)),
+					this.adapter.rename(rawTemp, rawTo),
 				);
 			} catch (error) {
 				await this.call(`restore ${from}`, () =>
@@ -242,16 +261,15 @@ export class VaultBackend implements Backend {
 				);
 				throw error;
 			}
-			this.forget(from);
 		} else {
 			if (await this.stat(to)) {
 				throw new ConflictError(`Already exists: ${to}`);
 			}
 			await this.call(`rename ${from}`, () =>
-				this.adapter.rename(this.resolve(from), this.resolve(to)),
+				this.adapter.rename(rawFrom, rawTo),
 			);
-			this.forget(from);
 		}
+		this.move(from, rawFrom, to, rawTo);
 		return this.statOrFail(to);
 	}
 
@@ -297,6 +315,27 @@ export class VaultBackend implements Backend {
 		return parent === ""
 			? path
 			: `${this.resolve(parent)}/${path.slice(parent.length + 1)}`;
+	}
+
+	/** Moves remembered on-disk paths at and below `from` to `to`. */
+	private move(from: string, rawFrom: string, to: string, rawTo: string): void {
+		this.forget(to);
+		const moved: [string, string][] = [];
+		for (const [key, raw] of this.rawPaths) {
+			if (key === from || key.startsWith(`${from}/`)) {
+				moved.push([key, raw]);
+			}
+		}
+		for (const [key, raw] of moved) {
+			this.rawPaths.delete(key);
+			const newKey = to + key.slice(from.length);
+			const newRaw = raw.startsWith(rawFrom)
+				? rawTo + raw.slice(rawFrom.length)
+				: this.resolve(newKey);
+			if (newRaw !== newKey) {
+				this.rawPaths.set(newKey, newRaw);
+			}
+		}
 	}
 
 	/** Drops remembered on-disk paths at and below `path`. */

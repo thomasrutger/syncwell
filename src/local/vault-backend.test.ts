@@ -1,6 +1,7 @@
 import type { ListedFiles, Stat } from "obsidian";
 import { describe, expect, it } from "vitest";
 import { ConflictError, listTree, NotFoundError } from "../backends/backend";
+import { runBackendContractTests } from "../backends/contract.test-helpers";
 import { type VaultAdapter, VaultBackend } from "./vault-backend";
 
 type Node =
@@ -347,6 +348,39 @@ describe("VaultBackend", () => {
 		expect(text(await adapter.readBinary(`.trash/${cafe}/b.md`))).toBe("b");
 	});
 
+	it("falls back to the NFC name when a remembered name is stale", async () => {
+		const { adapter, backend } = setup();
+		const nfd = "re\u0301sume\u0301.md";
+		const nfc = nfd.normalize("NFC");
+		adapter.file(nfd, "abc", 1000);
+		await backend.list("");
+		await adapter.rename(nfd, nfc);
+
+		expect(await backend.stat(nfc)).toMatchObject({ path: nfc, size: 3 });
+		await backend.write(nfc, bytes("new"), { mtime: 2000 });
+		expect([...adapter.nodes.keys()]).toEqual([nfc]);
+
+		await adapter.rename(nfc, nfd);
+		await backend.list("");
+		await adapter.rename(nfd, nfc);
+		await backend.list("");
+		expect(text(await backend.read(nfc))).toBe("new");
+	});
+
+	it("keeps non-NFC children reachable after a folder rename", async () => {
+		const { adapter, backend } = setup();
+		const nfd = "re\u0301sume\u0301.md";
+		const nfc = nfd.normalize("NFC");
+		adapter.folder("dir");
+		adapter.file(`dir/${nfd}`, "abc");
+		await listTree(backend);
+
+		await backend.rename("dir", "moved");
+		expect(text(await backend.read(`moved/${nfc}`))).toBe("abc");
+		await backend.rename(`moved/${nfc}`, "plain.md");
+		expect(text(await adapter.readBinary("plain.md"))).toBe("abc");
+	});
+
 	it("reports listed entries it cannot stat instead of dropping them", async () => {
 		const { adapter, backend } = setup();
 		adapter.file("a.md", "abc");
@@ -386,3 +420,8 @@ describe("VaultBackend", () => {
 		await expect(backend.checkConnection()).resolves.toBeUndefined();
 	});
 });
+
+runBackendContractTests(
+	"VaultBackend (fake adapter)",
+	() => new VaultBackend(new FakeAdapter(), { trashOption: () => "local" }),
+);
