@@ -230,44 +230,61 @@ describe("state file paths", () => {
 
 describe("AdapterStatePersistence", () => {
 	const PATH = ".obsidian/plugins/syncwell/state.json";
+	const stateJson = (target: string) =>
+		JSON.stringify({ version: 1, target, files: {} });
 
 	it("writes via a temporary file and replaces the old state", async () => {
 		const adapter = new MemoryAdapter();
 		const persistence = new AdapterStatePersistence(adapter, PATH);
 		expect(await persistence.load()).toBeNull();
-		await persistence.save("one");
-		await persistence.save("two");
-		expect(await persistence.load()).toBe("two");
+		await persistence.save(stateJson("one"));
+		await persistence.save(stateJson("two"));
+		expect(await persistence.load()).toBe(stateJson("two"));
 		expect([...adapter.files.keys()]).toEqual([PATH]);
 	});
 
 	it("keeps the old state when interrupted before the swap", async () => {
 		const adapter = new MemoryAdapter();
 		const persistence = new AdapterStatePersistence(adapter, PATH);
-		await persistence.save("old");
+		await persistence.save(stateJson("old"));
 		adapter.write = async () => {
 			throw new Error("crash");
 		};
-		await expect(persistence.save("new")).rejects.toThrow();
-		expect(await persistence.load()).toBe("old");
+		await expect(persistence.save(stateJson("new"))).rejects.toThrow();
+		expect(await persistence.load()).toBe(stateJson("old"));
 	});
 
 	it("recovers the temporary file when interrupted during the swap", async () => {
 		const adapter = new MemoryAdapter();
 		const persistence = new AdapterStatePersistence(adapter, PATH);
-		await persistence.save("old");
+		await persistence.save(stateJson("old"));
 		adapter.failRename = true;
-		await expect(persistence.save("new")).rejects.toThrow();
+		await expect(persistence.save(stateJson("new"))).rejects.toThrow();
 		adapter.failRename = false;
-		expect(await persistence.load()).toBe("new");
+		expect(await persistence.load()).toBe(stateJson("new"));
 		expect([...adapter.files.keys()]).toEqual([PATH]);
 
-		// A second crash while writing the next temp file keeps "new".
+		// A second crash while writing the next temp file keeps the promoted state.
 		adapter.write = async (path) => {
 			adapter.files.set(path, "partial");
 			throw new Error("crash");
 		};
-		await expect(persistence.save("newer")).rejects.toThrow();
-		expect(await persistence.load()).toBe("new");
+		await expect(persistence.save(stateJson("newer"))).rejects.toThrow();
+		expect(await persistence.load()).toBe(stateJson("new"));
+	});
+
+	it("does not promote a partial temporary file", async () => {
+		const adapter = new MemoryAdapter();
+		const persistence = new AdapterStatePersistence(adapter, PATH);
+		const partial = stateJson("t").slice(0, 10);
+		adapter.files.set(`${PATH}.tmp`, partial);
+		expect(await persistence.load()).toBe(partial);
+		expect([...adapter.files.keys()]).toEqual([`${PATH}.tmp`]);
+		const state = await SyncState.load(persistence, "t");
+		expect(state.emptyReason).toBe("corrupt");
+
+		await persistence.save(stateJson("t"));
+		expect(await persistence.load()).toBe(stateJson("t"));
+		expect([...adapter.files.keys()]).toEqual([PATH]);
 	});
 });

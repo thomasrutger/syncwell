@@ -263,6 +263,33 @@ type ParseResult = { data: StateData } | { reason: EmptyStateReason };
 
 function parseState(raw: string | null, target: string): ParseResult {
 	if (raw === null) return { reason: "missing" };
+	const checked = checkState(raw);
+	if ("newerVersion" in checked) {
+		throw new StateVersionError(checked.newerVersion);
+	}
+	if ("data" in checked && checked.data.target !== target) {
+		return { reason: "other-target" };
+	}
+	return checked;
+}
+
+/**
+ * Whether `raw` is a complete state file: valid JSON with a known schema
+ * version and a valid structure, or one with a newer version (whose
+ * structure this version cannot check). Used before promoting a temp file.
+ */
+function isCompleteState(raw: string): boolean {
+	const checked = checkState(raw);
+	return !("reason" in checked) || checked.reason !== "corrupt";
+}
+
+/** Validates a state file regardless of its target. */
+function checkState(
+	raw: string,
+):
+	| { data: StateData }
+	| { reason: "corrupt" | "old-version" }
+	| { newerVersion: number } {
 	let value: unknown;
 	try {
 		value = JSON.parse(raw);
@@ -273,12 +300,11 @@ function parseState(raw: string | null, target: string): ParseResult {
 	if (value.version !== STATE_SCHEMA_VERSION) {
 		if (!Number.isInteger(value.version)) return { reason: "corrupt" };
 		if ((value.version as number) > STATE_SCHEMA_VERSION) {
-			throw new StateVersionError(value.version as number);
+			return { newerVersion: value.version as number };
 		}
 		return { reason: "old-version" };
 	}
 	if (typeof value.target !== "string") return { reason: "corrupt" };
-	if (value.target !== target) return { reason: "other-target" };
 	if (value.cursor !== undefined && typeof value.cursor !== "string") {
 		return { reason: "corrupt" };
 	}
@@ -328,8 +354,10 @@ export type StateAdapter = Pick<
  * Saving writes `<path>.tmp` first and then renames it over `<path>`, so a
  * crash never leaves a half-written state file. Obsidian's rename refuses to
  * overwrite, so the old file is removed just before the rename; if a crash
- * hits that gap, {@link load} promotes the complete temporary file to
- * `<path>` so a later interrupted save cannot destroy it.
+ * hits that gap, {@link load} promotes the temporary file to `<path>`, so a
+ * later interrupted save cannot destroy it. A temporary file that is not a
+ * complete state (an interrupted first save) is returned as-is, loads as
+ * corrupt, and is replaced by the next save.
  */
 export class AdapterStatePersistence implements StatePersistence {
 	private readonly tmpPath: string;
@@ -346,8 +374,11 @@ export class AdapterStatePersistence implements StatePersistence {
 			return this.adapter.read(this.path);
 		}
 		if (await this.adapter.exists(this.tmpPath)) {
-			await this.adapter.rename(this.tmpPath, this.path);
-			return this.adapter.read(this.path);
+			const raw = await this.adapter.read(this.tmpPath);
+			if (isCompleteState(raw)) {
+				await this.adapter.rename(this.tmpPath, this.path);
+			}
+			return raw;
 		}
 		return null;
 	}
