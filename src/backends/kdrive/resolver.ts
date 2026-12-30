@@ -159,9 +159,15 @@ export class PathResolver {
 		return names;
 	}
 
-	/** Replaces the cached children of a folder with a fresh listing. */
-	private async relist(parentPath: string, parentId: number): Promise<void> {
-		const children = await this.client.listChildren(parentId);
+	/**
+	 * Lists the folder `parentId` at `parentPath`, replaces its cached
+	 * children with the result and returns the (non-trashed) children.
+	 */
+	async relist(parentPath: string, parentId: number): Promise<KDriveFile[]> {
+		const children = (await this.client.listChildren(parentId)).filter(
+			(child) =>
+				child.status !== "trashed" && child.status !== "trash_inherited",
+		);
 		const fresh = new Map<string, ResolvedFile>();
 		const ambiguous = new Set<string>();
 		for (const child of children) {
@@ -196,5 +202,6 @@ export class PathResolver {
 				this.cache.set(path, file);
 			}
 		}
+		return children;
 	}
 }

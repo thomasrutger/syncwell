@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import type { RequestFn } from "./client";
 import { KDriveConnection } from "./connection";
+import { KDriveBackend } from "./kdrive-backend";
 
 const token = process.env.SYNCWELL_KDRIVE_TOKEN;
 const driveId = process.env.SYNCWELL_KDRIVE_DRIVE_ID;
@@ -41,6 +42,17 @@ describe.skipIf(!token || !driveId || !folder)("kDrive (live)", () => {
 		await conn.checkConnection({ createFolder: true });
 		const root = await conn.resolve("");
 		expect(root?.kind).toBe("folder");
+	});
+
+	it("lists and stats the test folder", async () => {
+		const backend = new KDriveBackend(
+			new KDriveConnection(config, nodeRequest),
+		);
+		await backend.checkConnection();
+		expect(await backend.stat("")).toMatchObject({ path: "", kind: "folder" });
+		const entries = await backend.listAll();
+		expect(Array.isArray(entries)).toBe(true);
+		expect(await backend.stat("syncwell-missing-file.md")).toBeNull();
 	});
 
 	it("rejects an invalid token", async () => {

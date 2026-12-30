@@ -134,8 +134,11 @@ describe("KDriveClient", () => {
 	});
 
 	it("maps 429 to a rate limit error with retry-after", async () => {
-		const client = clientFor(() =>
-			json(429, { result: "error" }, { "Retry-After": "7" }),
+		const client = new KDriveClient(
+			"42",
+			"secret",
+			async () => json(429, { result: "error" }, { "Retry-After": "7" }),
+			{ maxRetries: 0 },
 		);
 		const error = await failure(client.call("GET", "/x"));
 		expect(error).toBeInstanceOf(RateLimitError);

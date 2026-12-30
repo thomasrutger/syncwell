@@ -46,24 +46,63 @@ export interface KDriveFile {
 	id: number;
 	name: string;
 	type: "dir" | "file" | string;
+	/** `trashed`, `trash_inherited`, `ok`, `locked`, `uploading` or null. */
+	status?: string | null;
+	/** Size in bytes (files only). */
+	size?: number;
+	/** Modification time in seconds since the Unix epoch. */
+	last_modified_at?: number;
+	/** Content hash, requested with `with=hash`. */
+	hash?: string;
+	/** ETag, requested with `with=etag`. */
+	etag?: string;
 }
+
+/** Extra fields requested for every file or directory. */
+const FILE_FIELDS = "hash,etag";
 
 export type Query = Record<string, string | number | undefined>;
 
 /** Page size for paginated listings (the API maximum). */
 const PAGE_LIMIT = 1000;
 
+export interface KDriveClientOptions {
+	baseUrl?: string;
+	/** Retries after HTTP 429 before giving up (default 4). */
+	maxRetries?: number;
+	/**
+	 * Longest wait before a retry (default 60 s). A `Retry-After` beyond this
+	 * fails immediately with a {@link RateLimitError}.
+	 */
+	maxRetryDelayMs?: number;
+	/** Waits `ms` milliseconds; replaceable in tests. */
+	sleep?: (ms: number) => Promise<void>;
+}
+
+const defaultSleep = (ms: number) =>
+	new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 /**
  * Thin kDrive REST client: adds the Bearer token, unwraps the
  * `{result, data, error}` envelope and maps failures to {@link BackendError}s.
  */
 export class KDriveClient {
+	private readonly baseUrl: string;
+	private readonly maxRetries: number;
+	private readonly maxRetryDelayMs: number;
+	private readonly sleep: (ms: number) => Promise<void>;
+
 	constructor(
 		readonly driveId: string,
 		private readonly token: string,
 		private readonly request: RequestFn,
-		private readonly baseUrl = KDRIVE_API_BASE,
-	) {}
+		options: KDriveClientOptions = {},
+	) {
+		this.baseUrl = options.baseUrl ?? KDRIVE_API_BASE;
+		this.maxRetries = options.maxRetries ?? 4;
+		this.maxRetryDelayMs = options.maxRetryDelayMs ?? 60_000;
+		this.sleep = options.sleep ?? defaultSleep;
+	}
 
 	/** Sends a request and returns the envelope's `data`. */
 	async call<T>(
@@ -94,6 +133,16 @@ export class KDriveClient {
 	listChildren(dirId: number): Promise<KDriveFile[]> {
 		return this.getAll<KDriveFile>(
 			`/3/drive/${this.driveId}/files/${dirId}/files`,
+			{ with: FILE_FIELDS },
+		);
+	}
+
+	/** Fetches one file or directory by id. */
+	getFile(fileId: number): Promise<KDriveFile> {
+		return this.call<KDriveFile>(
+			"GET",
+			`/3/drive/${this.driveId}/files/${fileId}`,
+			{ query: { with: FILE_FIELDS } },
 		);
 	}
 
@@ -106,7 +155,32 @@ export class KDriveClient {
 		);
 	}
 
+	/**
+	 * Sends a request, retrying after HTTP 429 with the server's
+	 * `Retry-After` delay or exponential backoff (1 s, 2 s, 4 s, ...).
+	 */
 	private async send<T>(
+		method: string,
+		path: string,
+		options: { query?: Query; json?: unknown },
+	): Promise<Envelope<T>> {
+		for (let attempt = 0; ; attempt++) {
+			try {
+				return await this.sendOnce<T>(method, path, options);
+			} catch (error) {
+				if (!(error instanceof RateLimitError) || attempt >= this.maxRetries) {
+					throw error;
+				}
+				const delay = error.retryAfterMs ?? 1000 * 2 ** attempt;
+				if (delay > this.maxRetryDelayMs) {
+					throw error;
+				}
+				await this.sleep(delay);
+			}
+		}
+	}
+
+	private async sendOnce<T>(
 		method: string,
 		path: string,
 		options: { query?: Query; json?: unknown },
