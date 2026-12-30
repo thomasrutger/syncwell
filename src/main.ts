@@ -158,7 +158,7 @@ export default class SyncwellPlugin extends Plugin {
 	 * Conflict handling. The default keeps both sides untouched and reports
 	 * conflicts as pending; the keep-both resolver (#11) plugs in here.
 	 */
-	protected createConflictResolver(): ConflictResolver {
+	protected conflictResolver(): ConflictResolver {
 		return keepConflictsPending;
 	}
 
@@ -238,7 +238,7 @@ export default class SyncwellPlugin extends Plugin {
 			remote,
 			state,
 			ignore: createIgnoreMatcher(this.ignoreOptions()),
-			conflictResolver: this.createConflictResolver(),
+			conflictResolver: this.conflictResolver(),
 			lockKey: path,
 		});
 	}
