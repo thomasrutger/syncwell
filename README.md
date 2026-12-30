@@ -25,7 +25,7 @@ Planned for the first release:
 - Conflict handling that **keeps both versions** (`note.conflict-<device>-<date>.md`); nothing is silently overwritten
 - Deletions go to the Obsidian trash locally and to the backend's trash remotely
 - **Dry-run mode**: show what a sync would do without changing anything
-- **Safety brake**: stop and ask when a sync would delete or overwrite an unusual number of files
+- **Safety brake**: stop and ask when a sync would delete or overwrite an unusual number of files (by default more than 10 files, or more than 10% of synced files once at least 5 are affected), or when one side suddenly appears empty
 - Configurable ignore rules (by default `.obsidian/workspace*.json` and Syncwell's own settings, which contain your credentials, are never synced)
 
 ## Backends
@@ -84,6 +84,7 @@ src/
   main.ts            Obsidian plugin entry point and commands
   settings.ts        Settings tab
   engine/            Backend-independent sync engine (state, diffing, conflicts, safety checks)
+  ui/                Modals and other Obsidian UI (e.g. the safety brake confirmation)
   backends/
     backend.ts       Backend interface
     kdrive/          Infomaniak kDrive backend
