@@ -11,10 +11,15 @@
  * which ignore rules exclude from sync) and per remote target (the file
  * records a target identity; state recorded for another target is ignored).
  *
+ * Only one remote target is kept per vault: switching the target discards the
+ * old target's state, so switching back is a first sync again.
+ *
  * Safety rule: whenever the stored state cannot be trusted (missing, corrupt,
- * unknown schema, other target) the store starts empty. An empty state means
+ * older schema, other target) the store starts empty. An empty state means
  * "first sync" (every path is new on both sides), never "everything was
  * deleted", so a lost state file can cause conflicts but not data loss.
+ * State written by a newer plugin version is neither used nor overwritten:
+ * loading it throws {@link StateVersionError}.
  */
 
 import type { DataAdapter } from "obsidian";
@@ -22,6 +27,40 @@ import type { Entry, Snapshot } from "../backends/backend";
 
 /** Current schema version of the persisted state. */
 export const STATE_SCHEMA_VERSION = 1;
+
+/** File name of the state in the plugin's folder. */
+export const STATE_FILE_NAME = "state.json";
+
+/** Suffix of the temporary file written while saving the state. */
+export const STATE_TMP_SUFFIX = ".tmp";
+
+/** Path of the state file in the plugin's folder (`manifest.dir`). */
+export function statePath(pluginDir: string): string {
+	return `${pluginDir}/${STATE_FILE_NAME}`;
+}
+
+/**
+ * Every file the state store may create in the plugin's folder. These must
+ * never be synced, so ignore rules should exclude them.
+ */
+export function stateFilePaths(pluginDir: string): string[] {
+	const path = statePath(pluginDir);
+	return [path, `${path}${STATE_TMP_SUFFIX}`];
+}
+
+/**
+ * The state file was written by a newer plugin version with a schema this
+ * version does not understand. The engine must not sync (and must not save
+ * state) until the plugin is updated.
+ */
+export class StateVersionError extends Error {
+	constructor(readonly version: number) {
+		super(
+			`Sync state has schema version ${version}, newer than supported version ${STATE_SCHEMA_VERSION}; update Syncwell.`,
+		);
+		this.name = "StateVersionError";
+	}
+}
 
 /**
  * What the engine remembers about one side of a file: enough to evaluate
@@ -53,7 +92,7 @@ export interface StateData {
 
 /** Why {@link SyncState.load} started with an empty state, if it did. */
 export type EmptyStateReason =
-	"missing" | "corrupt" | "unsupported-version" | "other-target";
+	"missing" | "corrupt" | "old-version" | "other-target";
 
 /** Loads and saves the state as an opaque JSON string. */
 export interface StatePersistence {
@@ -91,10 +130,12 @@ export interface SyncStateOptions {
  * Trade-off: saving after every action would rewrite the whole file each
  * time (slow for large vaults, wearing on mobile storage), while saving only
  * at the end would lose all progress of an interrupted sync. With periodic
- * saving, an interruption loses at most the last `flushEvery - 1` records.
- * Those paths then have no state and are handled like a first sync: equal
- * files are simply recorded again, differing ones become a keep-both
- * conflict, and nothing is deleted.
+ * saving, an interruption loses at most the last `flushEvery - 1` changes.
+ * After resuming, those paths still have their previous record (or none, if
+ * they are new). The completed actions then look like changes since that
+ * record and are evaluated again under the usual rules: equal files are
+ * simply recorded again, differing ones become a keep-both conflict or a
+ * restore, and nothing is deleted.
  */
 export class SyncState {
 	private files: Map<string, SyncedFile>;
@@ -121,6 +162,7 @@ export class SyncState {
 	 * or one recorded for another target, yields an empty state (see
 	 * {@link emptyReason}). Errors reading the file are propagated, so a sync
 	 * never runs on state that merely could not be read.
+	 * @throws StateVersionError if the state has a newer schema version.
 	 */
 	static async load(
 		persistence: StatePersistence,
@@ -229,10 +271,11 @@ function parseState(raw: string | null, target: string): ParseResult {
 	}
 	if (!isRecord(value)) return { reason: "corrupt" };
 	if (value.version !== STATE_SCHEMA_VERSION) {
-		return {
-			reason:
-				typeof value.version === "number" ? "unsupported-version" : "corrupt",
-		};
+		if (!Number.isInteger(value.version)) return { reason: "corrupt" };
+		if ((value.version as number) > STATE_SCHEMA_VERSION) {
+			throw new StateVersionError(value.version as number);
+		}
+		return { reason: "old-version" };
 	}
 	if (typeof value.target !== "string") return { reason: "corrupt" };
 	if (value.target !== target) return { reason: "other-target" };
@@ -280,12 +323,13 @@ export type StateAdapter = Pick<
 
 /**
  * Persists the state as a JSON file through Obsidian's {@link DataAdapter},
- * e.g. in the plugin's own folder (`${manifest.dir}/state.json`).
+ * normally at {@link statePath}`(manifest.dir)`.
  *
  * Saving writes `<path>.tmp` first and then renames it over `<path>`, so a
  * crash never leaves a half-written state file. Obsidian's rename refuses to
  * overwrite, so the old file is removed just before the rename; if a crash
- * hits that gap, {@link load} falls back to the complete temporary file.
+ * hits that gap, {@link load} promotes the complete temporary file to
+ * `<path>` so a later interrupted save cannot destroy it.
  */
 export class AdapterStatePersistence implements StatePersistence {
 	private readonly tmpPath: string;
@@ -294,7 +338,7 @@ export class AdapterStatePersistence implements StatePersistence {
 		private readonly adapter: StateAdapter,
 		readonly path: string,
 	) {
-		this.tmpPath = `${path}.tmp`;
+		this.tmpPath = `${path}${STATE_TMP_SUFFIX}`;
 	}
 
 	async load(): Promise<string | null> {
@@ -302,7 +346,8 @@ export class AdapterStatePersistence implements StatePersistence {
 			return this.adapter.read(this.path);
 		}
 		if (await this.adapter.exists(this.tmpPath)) {
-			return this.adapter.read(this.tmpPath);
+			await this.adapter.rename(this.tmpPath, this.path);
+			return this.adapter.read(this.path);
 		}
 		return null;
 	}
