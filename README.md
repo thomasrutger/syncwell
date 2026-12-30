@@ -21,10 +21,11 @@ Planned for the first release:
 
 - Two-way sync between a vault and a remote folder
 - Works on desktop and mobile (Android, iOS)
-- Sync on startup, on an interval, or manually
+- Sync on startup, on an interval, after files change, or manually (ribbon icon or the **Sync now** command)
+- Status bar with the last sync time, progress and errors (notices on mobile), and a sync log for troubleshooting (**Show sync log** command, or click the status bar)
 - Conflict handling that **keeps both versions** (`note.conflict-<device>-<date>.md`); nothing is silently overwritten
 - Deletions go to the Obsidian trash locally and to the backend's trash remotely
-- **Dry-run mode**: show what a sync would do without changing anything
+- **Dry-run mode** (**Dry run** command): show what a sync would do without changing anything
 - **Safety brake**: stop and ask when a sync would delete or overwrite an unusual number of files (by default more than 10 files, or more than 10% of synced files once at least 5 are affected), or when one side suddenly appears empty
 - Configurable ignore rules (by default `.obsidian/workspace*.json` and Syncwell's own settings, which contain your credentials, are never synced)
 
