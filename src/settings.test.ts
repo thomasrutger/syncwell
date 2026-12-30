@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SAFETY_SETTINGS } from "./engine/safety";
 import {
+	createDebouncedSaver,
 	defaultDeviceName,
 	defaultSettings,
 	migrateSettings,
@@ -132,5 +133,53 @@ describe("parseNonNegativeInt", () => {
 		for (const text of ["", "-1", "1.5", "1e3", "abc"]) {
 			expect(parseNonNegativeInt(text)).toBeNull();
 		}
+	});
+});
+
+describe("createDebouncedSaver", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("saves once after requests stop", async () => {
+		vi.useFakeTimers();
+		const save = vi.fn(async () => {});
+		const saver = createDebouncedSaver(save, 500, () => {});
+		saver.schedule();
+		await vi.advanceTimersByTimeAsync(400);
+		saver.schedule();
+		await vi.advanceTimersByTimeAsync(400);
+		expect(save).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(save).toHaveBeenCalledTimes(1);
+	});
+
+	it("flush runs a pending save at once and nothing later", async () => {
+		vi.useFakeTimers();
+		const save = vi.fn(async () => {});
+		const saver = createDebouncedSaver(save, 500, () => {});
+		await saver.flush();
+		expect(save).not.toHaveBeenCalled();
+		saver.schedule();
+		await saver.flush();
+		expect(save).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(save).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports errors of scheduled saves and keeps working", async () => {
+		vi.useFakeTimers();
+		const onError = vi.fn();
+		const save = vi
+			.fn<() => Promise<void>>()
+			.mockRejectedValueOnce(new Error("disk full"))
+			.mockResolvedValue();
+		const saver = createDebouncedSaver(save, 500, onError);
+		saver.schedule();
+		await vi.advanceTimersByTimeAsync(500);
+		expect(onError).toHaveBeenCalledOnce();
+		saver.schedule();
+		await saver.flush();
+		expect(save).toHaveBeenCalledTimes(2);
 	});
 });

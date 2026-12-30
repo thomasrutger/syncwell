@@ -26,13 +26,22 @@ import {
 /** What the settings tab needs from the plugin. */
 export interface SettingsHost extends Plugin {
 	settings: SyncwellSettings;
-	/** Persists the settings and notifies settings-change listeners. */
+	/** Persists the settings now and notifies settings-change listeners. */
 	saveSettings(): Promise<void>;
+	/** Like {@link saveSettings}, but debounced for typing. */
+	requestSaveSettings(): void;
+	/** Runs a pending debounced save. */
+	flushSettings(): Promise<void>;
 }
+
+const TARGET_CHANGE_WARNING =
+	"Changing this makes the next sync a first sync: files that differ are kept as both versions and nothing is deleted. Run a dry run first.";
 
 /** Syncwell's tab under Settings → Community plugins. */
 export class SyncwellSettingTab extends PluginSettingTab {
 	private testing = false;
+	/** Applies target fields that were edited but not yet committed. */
+	private pendingCommits: (() => Promise<void>)[] = [];
 
 	constructor(
 		app: App,
@@ -44,6 +53,7 @@ export class SyncwellSettingTab extends PluginSettingTab {
 	override display(): void {
 		const { containerEl } = this;
 		containerEl.empty();
+		this.pendingCommits = [];
 		const settings = this.host.settings;
 
 		new Setting(containerEl).setName("Storage").setHeading();
@@ -53,6 +63,7 @@ export class SyncwellSettingTab extends PluginSettingTab {
 			.addDropdown((dropdown) => {
 				for (const id of BACKEND_IDS) dropdown.addOption(id, BACKEND_NAMES[id]);
 				dropdown.setValue(settings.backend).onChange(async (value) => {
+					await this.commitPending();
 					settings.backend = value as BackendId;
 					await this.host.saveSettings();
 					this.display();
@@ -86,13 +97,13 @@ export class SyncwellSettingTab extends PluginSettingTab {
 				"Used in the names of conflict copies (note.conflict-<device>-<date>.md). Letters, digits, - and _ only.",
 			)
 			.addText((text) =>
-				text.setValue(settings.deviceName).onChange(async (value) => {
+				text.setValue(settings.deviceName).onChange((value) => {
 					const name = sanitiseDeviceName(value);
 					const valid = name !== "" && name === value.trim();
 					text.inputEl.toggleClass("syncwell-invalid", !valid);
 					if (name !== "") {
 						settings.deviceName = name;
-						await this.host.saveSettings();
+						this.host.requestSaveSettings();
 					}
 				}),
 			);
@@ -168,12 +179,48 @@ export class SyncwellSettingTab extends PluginSettingTab {
 				return errors;
 			};
 			showErrors(settings.ignorePatterns);
-			area.onChange(async (value) => {
+			area.onChange((value) => {
 				if (showErrors(value).length === 0) {
 					settings.ignorePatterns = value;
-					await this.host.saveSettings();
+					this.host.requestSaveSettings();
 				}
 			});
+		});
+	}
+
+	override hide(): void {
+		void this.commitPending().then(() => this.host.flushSettings());
+		super.hide();
+	}
+
+	private async commitPending(): Promise<void> {
+		await Promise.all(this.pendingCommits.map((commit) => commit()));
+	}
+
+	/**
+	 * A text field for a sync target value. It is applied when the field is
+	 * committed (blur/enter) or the tab closes, never per keystroke, so a sync
+	 * never sees a half-typed target.
+	 */
+	private targetText(
+		setting: Setting,
+		get: () => string,
+		set: (value: string) => void,
+		configure: (text: TextComponent) => void = () => {},
+	): void {
+		setting.addText((text) => {
+			configure(text);
+			text.setValue(get());
+			const commit = async (): Promise<void> => {
+				const value = text.getValue().trim();
+				if (value === get()) return;
+				set(value);
+				await this.host.saveSettings();
+			};
+			text.inputEl.addEventListener("change", () => {
+				void commit();
+			});
+			this.pendingCommits.push(commit);
 		});
 	}
 
@@ -183,44 +230,48 @@ export class SyncwellSettingTab extends PluginSettingTab {
 			cls: "setting-item-description",
 			text: "Your API token is stored unencrypted in this vault's plugin folder (data.json). Syncwell never syncs that file.",
 		});
-		new Setting(containerEl)
-			.setName("kDrive ID")
-			.setDesc("The number after /drive/ in the kDrive web address.")
-			.addText((text) => {
+		this.targetText(
+			new Setting(containerEl)
+				.setName("kDrive ID")
+				.setDesc(
+					`The number after /drive/ in the kDrive web address. ${TARGET_CHANGE_WARNING}`,
+				),
+			() => kdrive.driveId,
+			(value) => {
+				kdrive.driveId = value;
+			},
+			(text) => {
 				text.inputEl.inputMode = "numeric";
-				text
-					.setPlaceholder("123456")
-					.setValue(kdrive.driveId)
-					.onChange(async (value) => {
-						kdrive.driveId = value.trim();
-						await this.host.saveSettings();
-					});
-			});
-		new Setting(containerEl)
-			.setName("API token")
-			.setDesc(
-				"An Infomaniak API token with the kDrive scope (Infomaniak Manager → Profile → Developer → API tokens).",
-			)
-			.addText((text) => {
+				text.setPlaceholder("123456");
+			},
+		);
+		this.targetText(
+			new Setting(containerEl)
+				.setName("API token")
+				.setDesc(
+					"An Infomaniak API token with the kDrive scope (Infomaniak Manager → Profile → Developer → API tokens).",
+				),
+			() => kdrive.token,
+			(value) => {
+				kdrive.token = value;
+			},
+			(text) => {
 				text.inputEl.type = "password";
 				text.inputEl.autocomplete = "off";
-				text.setValue(kdrive.token).onChange(async (value) => {
-					kdrive.token = value.trim();
-					await this.host.saveSettings();
-				});
-			});
-		new Setting(containerEl)
-			.setName("Remote folder")
-			.setDesc("Folder on kDrive to sync this vault with.")
-			.addText((text) =>
-				text
-					.setPlaceholder("/Private/notes")
-					.setValue(kdrive.remoteFolder)
-					.onChange(async (value) => {
-						kdrive.remoteFolder = value.trim();
-						await this.host.saveSettings();
-					}),
-			);
+			},
+		);
+		this.targetText(
+			new Setting(containerEl)
+				.setName("Remote folder")
+				.setDesc(
+					`Folder on kDrive to sync this vault with. ${TARGET_CHANGE_WARNING}`,
+				),
+			() => kdrive.remoteFolder,
+			(value) => {
+				kdrive.remoteFolder = value;
+			},
+			(text) => text.setPlaceholder("/Private/notes"),
+		);
 		new Setting(containerEl)
 			.setName("Test connection")
 			.setDesc(
@@ -242,6 +293,7 @@ export class SyncwellSettingTab extends PluginSettingTab {
 	private async testConnection(createFolder: boolean): Promise<void> {
 		if (this.testing) return;
 		this.testing = true;
+		await this.commitPending();
 		const kdrive = { ...this.host.settings.kdrive };
 		const notice = new Notice("Syncwell: testing the kDrive connection…", 0);
 		try {
@@ -272,12 +324,12 @@ export class SyncwellSettingTab extends PluginSettingTab {
 				text.inputEl.type = "number";
 				text.inputEl.min = "0";
 				if (max !== undefined) text.inputEl.max = String(max);
-				text.setValue(String(get())).onChange(async (value) => {
+				text.setValue(String(get())).onChange((value) => {
 					const parsed = parseNonNegativeInt(value, max);
 					text.inputEl.toggleClass("syncwell-invalid", parsed === null);
 					if (parsed !== null) {
 						set(parsed);
-						await this.host.saveSettings();
+						this.host.requestSaveSettings();
 					}
 				});
 			});

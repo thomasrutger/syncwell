@@ -162,6 +162,53 @@ export function parseNonNegativeInt(
 	return value <= max ? value : null;
 }
 
+/** Delay before settings typed in the settings tab are saved. */
+export const SETTINGS_SAVE_DELAY_MS = 500;
+
+/** Coalesces frequent save requests into one save after a quiet period. */
+export interface DebouncedSaver {
+	/** Requests a save; it runs `delayMs` after the last request. */
+	schedule(): void;
+	/** Runs a pending save now; resolves when no save is pending or running. */
+	flush(): Promise<void>;
+}
+
+/**
+ * Creates a {@link DebouncedSaver} around `save`. Errors from a scheduled
+ * save go to `onError`; errors from a save run by `flush` are thrown.
+ */
+export function createDebouncedSaver(
+	save: () => Promise<void>,
+	delayMs: number,
+	onError: (error: unknown) => void,
+): DebouncedSaver {
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	let running: Promise<void> = Promise.resolve();
+	const run = (): Promise<void> => {
+		if (timer !== null) {
+			clearTimeout(timer);
+			timer = null;
+		}
+		running = running.then(save, save);
+		return running;
+	};
+	return {
+		schedule() {
+			if (timer !== null) clearTimeout(timer);
+			timer = setTimeout(() => {
+				run().catch(onError);
+			}, delayMs);
+		},
+		async flush() {
+			if (timer !== null) {
+				await run();
+			} else {
+				await running.catch(() => {});
+			}
+		},
+	};
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
