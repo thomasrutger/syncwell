@@ -128,6 +128,35 @@ describe.skipIf(!token || !driveId || !folder)("kDrive (live)", () => {
 		expect(await backend.stat(dir)).toBeNull();
 	});
 
+	it("reports changes from the activity log", { timeout: 90_000 }, async () => {
+		const conn = new KDriveConnection(config, nodeRequest);
+		const backend = new KDriveBackend(conn);
+		await conn.checkConnection({ createFolder: true });
+		const begin = await backend.changesSince(null);
+		expect(begin.type).toBe("changes");
+		if (begin.type !== "changes") return;
+		const dir = `live-changes-${Date.now()}`;
+		try {
+			await backend.mkdir(dir);
+			await backend.write(`${dir}/a.md`, bytes("a"), { mtime: Date.now() });
+			await backend.rename(`${dir}/a.md`, `${dir}/b.md`);
+			// The activity log may lag behind; poll for a while.
+			let paths: string[] = [];
+			for (let i = 0; i < 10 && !paths.includes(`${dir}/b.md`); i++) {
+				await new Promise((resolve) => setTimeout(resolve, 3000));
+				const result = await backend.changesSince(begin.cursor);
+				expect(result.type).toBe("changes");
+				if (result.type !== "changes") return;
+				paths = result.changes.map((c) =>
+					c.type === "deleted" ? c.path : c.entry.path,
+				);
+			}
+			expect(paths).toContain(`${dir}/b.md`);
+		} finally {
+			await backend.delete(dir);
+		}
+	});
+
 	it("rejects an invalid token", async () => {
 		const conn = new KDriveConnection(
 			{ ...config, token: "invalid" },

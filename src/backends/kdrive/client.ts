@@ -7,7 +7,7 @@ import {
 	OtherBackendError,
 	RateLimitError,
 } from "../backend";
-import { KDriveBusyError } from "./errors";
+import { KDriveBusyError, KDriveForbiddenError } from "./errors";
 
 export const KDRIVE_API_BASE = "https://api.infomaniak.com";
 
@@ -43,6 +43,8 @@ interface Envelope<T> {
 	error?: { code?: string; description?: string };
 	cursor?: string | null;
 	has_more?: boolean;
+	/** Server time in seconds when the dataset was generated. */
+	response_at?: number;
 }
 
 /** A file or directory as returned by the kDrive API (fields we use). */
@@ -64,6 +66,34 @@ export interface KDriveFile {
 	 * used as an upload precondition (`If-Match`), never as a revision.
 	 */
 	etag?: string | null;
+}
+
+/** An entry of the kDrive activity log (fields we use). */
+export interface KDriveActivity {
+	id: number;
+	/** Time of the activity in seconds since the Unix epoch. */
+	created_at: number;
+	/** E.g. `file_create`, `file_update`, `file_rename`, `file_trash`. */
+	action: string;
+	file_id: number;
+	/**
+	 * Drive path after the activity, e.g. `/Private/notes/a.md` (format
+	 * assumed from the spec's example, unverified).
+	 */
+	new_path?: string | null;
+	/** Drive path before the activity (renames and moves). */
+	old_path?: string | null;
+	/** The item in its current state, requested with `with=file`; null once deleted. */
+	file?: KDriveFile | null;
+}
+
+/** Activities of a folder subtree, see {@link KDriveClient.listActivities}. */
+export interface ActivityPage {
+	activities: KDriveActivity[];
+	/** Server time in seconds when the first page was generated, if reported. */
+	responseAt?: number;
+	/** Whether listing stopped at `maxItems` before the end. */
+	truncated: boolean;
 }
 
 /** Extra fields requested for every file or directory. */
@@ -185,15 +215,34 @@ export class KDriveClient {
 	 *   the missing items would look deleted.
 	 */
 	async getAll<T>(path: string, query: Query = {}): Promise<T[]> {
+		return (await this.getPages<T>(path, query)).items;
+	}
+
+	/**
+	 * Fetches the pages of a cursor-paginated GET endpoint, stopping early
+	 * once more than `maxItems` items arrived.
+	 */
+	private async getPages<T>(
+		path: string,
+		query: Query,
+		maxItems = Number.POSITIVE_INFINITY,
+	): Promise<{ items: T[]; responseAt?: number; truncated: boolean }> {
 		const items: T[] = [];
+		let responseAt: number | undefined;
 		let cursor: string | undefined;
 		for (;;) {
 			const page = await this.send<T[]>("GET", path, {
 				query: { ...query, limit: PAGE_LIMIT, cursor },
 			});
+			if (cursor === undefined && typeof page.response_at === "number") {
+				responseAt = page.response_at;
+			}
 			items.push(...(page.data ?? []));
 			if (!page.has_more) {
-				return items;
+				return { items, responseAt, truncated: false };
+			}
+			if (items.length > maxItems) {
+				return { items, responseAt, truncated: true };
 			}
 			if (typeof page.cursor !== "string" || page.cursor === "") {
 				throw new OtherBackendError(
@@ -226,6 +275,46 @@ export class KDriveClient {
 			`/3/drive/${this.driveId}/files/${dirId}/files`,
 			{ with: FILE_FIELDS, depth: "unlimited" },
 		);
+	}
+
+	/**
+	 * Lists the activities of a folder and everything below it (the whole
+	 * drive for the root, id 1) since `fromDate` (seconds), following
+	 * pagination. Without `fromDate`, fetches only one small page, e.g. to
+	 * learn the server time from `responseAt`.
+	 *
+	 * Unverified: `from_date` is not in the published v3 spec (which lists
+	 * `from` without a unit); it is what Infomaniak's own kDrive apps send.
+	 * Callers must not rely on it being applied or inclusive.
+	 */
+	async listActivities(
+		folderId: number,
+		fromDate?: number,
+		maxItems?: number,
+	): Promise<ActivityPage> {
+		const path =
+			folderId === 1
+				? `/3/drive/${this.driveId}/files/activities`
+				: `/3/drive/${this.driveId}/files/${folderId}/activities`;
+		const query: Query = { depth: "unlimited", with: "file" };
+		if (fromDate === undefined) {
+			const page = await this.send<KDriveActivity[]>("GET", path, {
+				query: { ...query, limit: 5 },
+			});
+			return {
+				activities: page.data ?? [],
+				responseAt:
+					typeof page.response_at === "number" ? page.response_at : undefined,
+				truncated: Boolean(page.has_more),
+			};
+		}
+		const { items, responseAt, truncated } =
+			await this.getPages<KDriveActivity>(
+				path,
+				{ ...query, from_date: fromDate },
+				maxItems,
+			);
+		return { activities: items, responseAt, truncated };
 	}
 
 	/** Fetches one file or directory by id. */
@@ -503,7 +592,7 @@ function toBackendError(
 		);
 	}
 	if (status === 403) {
-		return new AuthError(
+		return new KDriveForbiddenError(
 			`kDrive denied access (${code ?? "forbidden"}): check that the API token has the kDrive scope and that your account has permission for this drive and folder. ${suffix}`,
 		);
 	}

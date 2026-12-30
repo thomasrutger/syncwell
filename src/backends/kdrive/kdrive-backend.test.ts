@@ -771,3 +771,331 @@ describe("KDriveClient pagination", () => {
 		},
 	);
 });
+
+describe("KDriveBackend changesSince", () => {
+	const bytes = (text: string) =>
+		new TextEncoder().encode(text).buffer as ArrayBuffer;
+	const MTIME = 1_700_000_123_456;
+
+	async function start(options: FakeKDriveOptions = {}) {
+		const { drive, backend } = fakeBackend(options);
+		const vault = drive.mkdirs("Private/vault");
+		const begin = await backend.changesSince(null);
+		if (begin.type !== "changes") throw new Error("expected changes");
+		let cursor = begin.cursor;
+		/** Returns the changes since the previous call. */
+		const next = async () => {
+			const result = await backend.changesSince(cursor);
+			if (result.type !== "changes") throw new Error("expected changes");
+			cursor = result.cursor;
+			return result.changes;
+		};
+		return { drive, backend, vault, next, cursor: () => cursor };
+	}
+
+	it("reports a renamed folder as one move and edits as changes", async () => {
+		const { drive, backend, next } = await start();
+		await backend.mkdir("a/sub");
+		const file = await backend.write("a/sub/x.md", bytes("x"), {
+			mtime: MTIME,
+		});
+		await next();
+		const folderId = drive.mkdirs("Private/vault/a");
+		drive.move(folderId, { name: "b" });
+		drive.edit(Number(file.id), "edited");
+		// The edit inside the moved folder touches its new path.
+		const changes = await next();
+		expect(changes.map((c) => c.type)).toEqual([
+			"deleted",
+			"changed",
+			"changed",
+			"changed",
+		]);
+		expect(changes[0]).toEqual({ type: "deleted", path: "a", kind: "folder" });
+		expect(
+			changes.slice(1).map((c) => c.type === "changed" && c.entry.path),
+		).toEqual(["b", "b/sub", "b/sub/x.md"]);
+
+		drive.move(folderId, { name: "c" });
+		const moved = await next();
+		expect(moved[0]).toEqual({
+			type: "moved",
+			from: "b",
+			entry: expect.objectContaining({ path: "c", kind: "folder" }),
+		});
+		// The subtree too, in case the old path was never known.
+		expect(
+			moved.slice(1).map((c) => c.type === "changed" && c.entry.path),
+		).toEqual(["c/sub", "c/sub/x.md"]);
+	});
+
+	it("reports folders moved in or restored with their subtree", async () => {
+		const { drive, vault, next } = await start();
+		const outside = drive.mkdirs("Private/other/deep");
+		drive.addFile(outside, "y.md", "y");
+		await next();
+		const other = drive.mkdirs("Private/other");
+		drive.move(other, { parent: vault });
+		const paths = (changes: Awaited<ReturnType<typeof next>>) =>
+			changes.map((c) => (c.type === "deleted" ? `-${c.path}` : c.entry.path));
+		expect(paths(await next())).toEqual([
+			"other",
+			"other/deep",
+			"other/deep/y.md",
+		]);
+
+		drive.move(other, { trash: true });
+		expect(await next()).toEqual([
+			{ type: "deleted", path: "other", kind: "folder" },
+		]);
+		drive.move(other, { trash: false });
+		expect(paths(await next())).toEqual([
+			"other",
+			"other/deep",
+			"other/deep/y.md",
+		]);
+		drive.move(other, { parent: drive.mkdirs("Private") });
+		expect(await next()).toEqual([
+			{ type: "deleted", path: "other", kind: "folder" },
+		]);
+	});
+
+	it("ignores changes outside the remote folder", async () => {
+		const { drive, next } = await start();
+		drive.addFile(drive.mkdirs("Private/elsewhere"), "z.md", "z");
+		expect(await next()).toEqual([]);
+	});
+
+	it("reports the current state, not each activity", async () => {
+		const { drive, backend, vault, next } = await start();
+		const old = await backend.write("a.md", bytes("old"), { mtime: MTIME });
+		await next();
+		await backend.delete("a.md");
+		drive.addFile(vault, "a.md", "new");
+		const changes = await next();
+		expect(changes).toEqual([
+			{ type: "changed", entry: expect.objectContaining({ path: "a.md" }) },
+		]);
+		expect(changes[0]?.type === "changed" && changes[0].entry.id).not.toBe(
+			old.id,
+		);
+	});
+
+	it("reports an activity recorded late within the overlap", async () => {
+		const { drive, vault, next } = await start();
+		drive.clock += 1000;
+		await next();
+		// Logged now, but dated before the previous request.
+		drive.addFile(vault, "late.md", "x");
+		const { activities } = drive;
+		const late = activities[activities.length - 1];
+		if (late) late.created_at = drive.clock - 200;
+		expect(await next()).toEqual([
+			{ type: "changed", entry: expect.objectContaining({ path: "late.md" }) },
+		]);
+		expect(await next()).toEqual([]);
+	});
+
+	it("rejects busy items like a listing does", async () => {
+		const { drive, vault, backend, cursor } = await start();
+		const id = drive.addFile(vault, "big.bin", "x");
+		drive.uploading.add(id);
+		await expect(backend.changesSince(cursor())).rejects.toBeInstanceOf(
+			KDriveBusyError,
+		);
+		drive.uploading.delete(id);
+		expect(await backend.changesSince(cursor())).toMatchObject({
+			type: "changes",
+			changes: [{ type: "changed" }],
+		});
+	});
+
+	describe("asks for a full listing", () => {
+		const activity = (extra: Record<string, unknown>) => ({
+			id: 10_000,
+			created_at: 1_700_000_000,
+			action: "file_update",
+			file_id: 9_999,
+			new_path: "/Private/vault/x.md",
+			file: null,
+			...extra,
+		});
+
+		it.each([
+			["an unknown action", { action: "file_teleport" }],
+			["a rename seen by an external user", { action: "file_rename_alias" }],
+			["a path outside the folder", { new_path: "/Elsewhere/x.md" }],
+			["a missing path", { new_path: undefined }],
+			["a move without its old path", { action: "file_move" }],
+			["a timestamp as text", { created_at: "2023-11-14T22:13:20Z" }],
+			["a timestamp in milliseconds", { created_at: 1_700_000_000_000 }],
+		])("for %s", async (_, extra) => {
+			const { drive, backend, cursor } = await start({
+				unscopedActivities: true,
+			});
+			drive.activities.push(activity(extra));
+			expect(await backend.changesSince(cursor())).toEqual({ type: "reset" });
+		});
+
+		it("without file details (with=file ignored)", async () => {
+			const { drive, backend, vault, cursor } = await start({
+				withoutFileDetails: true,
+			});
+			drive.addFile(vault, "a.md", "a");
+			expect(await backend.changesSince(cursor())).toEqual({ type: "reset" });
+		});
+
+		it("for an activity of the remote folder itself", async () => {
+			const { drive, backend, vault, cursor } = await start();
+			drive.activities.push(
+				activity({ file_id: vault, new_path: "/Private/vault" }),
+			);
+			expect(await backend.changesSince(cursor())).toEqual({ type: "reset" });
+		});
+
+		it("for an old cursor", async () => {
+			const { drive, backend, cursor } = await start();
+			drive.clock += 8 * 24 * 3600;
+			expect(await backend.changesSince(cursor())).toEqual({ type: "reset" });
+		});
+
+		it("when the remote folder was replaced", async () => {
+			const { drive, backend, vault, cursor } = await start();
+			drive.move(vault, { trash: true });
+			drive.mkdirs("Private/vault");
+			expect(await backend.changesSince(cursor())).toEqual({ type: "reset" });
+			// The next attempt resolves the new folder and starts over.
+			expect(await backend.changesSince(null)).toMatchObject({
+				type: "changes",
+			});
+		});
+
+		it("without access to the activity endpoint or server time", async () => {
+			for (const options of [
+				{ withoutActivities: true },
+				{ forbiddenActivities: true },
+				{ withoutResponseAt: true },
+			]) {
+				const { backend } = fakeBackend(options);
+				expect(await backend.changesSince(null)).toEqual({ type: "reset" });
+			}
+		});
+
+		it("for a live item not at the path the log names", async () => {
+			const { drive, backend, vault, cursor } = await start();
+			drive.addFile(vault, "a.md", "a");
+			const logged = drive.activities[drive.activities.length - 1];
+			if (logged) logged.new_path = "/Private/vault/b.md";
+			expect(await backend.changesSince(cursor())).toEqual({ type: "reset" });
+		});
+
+		it("when too many activities would enlarge the cursor", async () => {
+			const { drive, backend, vault, cursor } = await start();
+			for (let i = 0; i <= 1000; i++) {
+				drive.log("file_access", vault);
+			}
+			expect(await backend.changesSince(cursor())).toEqual({ type: "reset" });
+		});
+
+		it("for a cursor of another format", async () => {
+			const { backend, cursor } = await start();
+			const other = cursor().replace(/^kdrive-activities\.v1/, "x");
+			expect(await backend.changesSince(other)).toEqual({ type: "reset" });
+		});
+	});
+
+	it("keeps a snapshot in step with listings despite racing moves", async () => {
+		const { drive, backend, vault } = await start();
+		const a = drive.mkdirs("Private/vault/a");
+		drive.addFile(drive.mkdirs("Private/vault/a/sub"), "x.md", "x");
+		const snapshot = new Map<string, string | undefined>();
+		const relist = async () => {
+			snapshot.clear();
+			for (const e of await listTree(backend)) snapshot.set(e.path, e.id);
+		};
+		let cursor = "";
+		const sync = async () => {
+			const result = await backend.changesSince(cursor);
+			if (result.type === "reset") {
+				const begin = await backend.changesSince(null);
+				if (begin.type !== "changes") throw new Error("expected changes");
+				cursor = begin.cursor;
+				await relist();
+				return;
+			}
+			cursor = result.cursor;
+			for (const c of result.changes) {
+				const gone =
+					c.type === "changed"
+						? undefined
+						: c.type === "moved"
+							? c.from
+							: c.path;
+				if (gone !== undefined) {
+					for (const p of [...snapshot.keys()]) {
+						if (p === gone || p.startsWith(`${gone}/`)) {
+							const rest = p.slice(gone.length);
+							snapshot.delete(p);
+							if (c.type === "moved" && rest !== "") {
+								snapshot.set(c.entry.path + rest, undefined);
+							}
+						}
+					}
+				}
+				if (c.type !== "deleted") snapshot.set(c.entry.path, c.entry.id);
+			}
+		};
+		const begin = await backend.changesSince(null);
+		if (begin.type !== "changes") throw new Error("expected changes");
+		cursor = begin.cursor;
+		await relist();
+		const steps: [() => void, () => void][] = [
+			[() => drive.move(a, { name: "b" }), () => drive.move(a, { name: "c" })],
+			[() => drive.move(a, { name: "d" }), () => undefined],
+			[
+				() => drive.move(a, { parent: drive.mkdirs("Private") }),
+				() => drive.move(a, { parent: vault }),
+			],
+			[
+				() => drive.move(a, { trash: true }),
+				() => drive.move(a, { trash: false }),
+			],
+		];
+		for (const [before, during] of steps) {
+			before();
+			drive.afterActivities = () => {
+				drive.afterActivities = undefined;
+				during();
+			};
+			await sync();
+			await sync();
+			const listed = new Map(
+				(await listTree(backend)).map((e) => [e.path, e.id]),
+			);
+			expect([...snapshot.keys()].sort()).toEqual([...listed.keys()].sort());
+		}
+	});
+
+	it("always needs a full listing when the remote folder is the drive root", async () => {
+		const drive = new FakeKDrive();
+		const top = drive.addFile(1, "top.md", "t");
+		const backend = new KDriveBackend(
+			new KDriveConnection({ ...fakeConfig, remoteFolder: "" }, drive.request),
+		);
+		expect(await backend.changesSince(null)).toEqual({ type: "reset" });
+		// A delete logged in an unexpected path format must not be reported
+		// as a delete of another path (#23).
+		drive.move(top, { trash: true });
+		const logged = drive.activities[drive.activities.length - 1];
+		if (logged) logged.new_path = "/My kDrive/top.md";
+		const since = drive.clock - 60;
+		expect(
+			await backend.changesSince(`kdrive-activities.v1:1:${since}:`),
+		).toEqual({ type: "reset" });
+		expect(
+			drive.requests.some((r) =>
+				new URL(r.url).pathname.endsWith("/activities"),
+			),
+		).toBe(false);
+	});
+});
