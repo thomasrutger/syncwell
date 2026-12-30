@@ -10,6 +10,7 @@ import { MemoryBackend } from "../backends/memory/memory-backend";
 import type { ConflictResolver } from "./execute";
 import { createIgnoreMatcher } from "./ignore";
 import type { PlanAction } from "./plan";
+import { checkSafety } from "./safety";
 import { type StatePersistence, SyncState, snapshotOf } from "./state";
 import { SyncEngine, SyncInProgressError } from "./sync";
 
@@ -719,6 +720,23 @@ describe("SyncEngine", () => {
 		expect(result.execution).toBeNull();
 		expect(remote.trash).toEqual([]);
 		expect(Object.keys(await contents(remote))).not.toContain("z.md");
+	});
+
+	it("gives beforeExecute the listings and the state count for the safety brake", async () => {
+		const { local, remote, engine } = await synced();
+		for (const path of ["a.md", "b.md", "dir/c.md"]) await local.delete(path);
+		let trip: ReturnType<typeof checkSafety> | undefined;
+		const result = await engine.sync({
+			beforeExecute: (plan, context) => {
+				expect(context.stateFiles).toBe(3);
+				expect(context.remote.filter((e) => e.kind === "file")).toHaveLength(3);
+				trip = checkSafety(plan, context);
+				return trip.ok;
+			},
+		});
+		expect(trip?.ok).toBe(false);
+		expect(result.execution).toBeNull();
+		expect(remote.trash).toEqual([]);
 	});
 
 	it("leaves ignored entries out on both sides", async () => {

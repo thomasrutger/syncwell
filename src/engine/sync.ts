@@ -48,6 +48,19 @@ export interface SyncEngineOptions {
 	lockKey?: string;
 }
 
+/**
+ * What a plan was made from, for checks such as the safety brake
+ * (`SafetyContext` in `./safety`).
+ */
+export interface PlanContext {
+	/** The local listing, after ignore rules. */
+	local: readonly Entry[];
+	/** The remote listing, after ignore rules. */
+	remote: readonly Entry[];
+	/** Number of files in the state, counted before planning. */
+	stateFiles: number;
+}
+
 /** Options for one {@link SyncEngine.sync} run. */
 export interface SyncRunOptions {
 	/**
@@ -57,6 +70,7 @@ export interface SyncRunOptions {
 	 */
 	beforeExecute?: (
 		plan: readonly PlanAction[],
+		context: PlanContext,
 	) => boolean | undefined | Promise<boolean | undefined>;
 	/** Stops the run before the next action when aborted. */
 	signal?: AbortSignal;
@@ -106,15 +120,24 @@ export class SyncEngine {
 			listTree(local),
 			listTree(remote),
 		]);
+		const localListed = this.filter(localEntries);
+		const remoteListed = this.filter(remoteEntries);
+		// Counted before planSync consumes the state iterator.
+		const stateFiles = countStateFiles(state);
 		const plan = planSync({
-			local: this.filter(localEntries),
-			remote: this.filter(remoteEntries),
+			local: localListed,
+			remote: remoteListed,
 			state: state.entries(),
 			localMtimePrecisionMs: local.mtimePrecisionMs,
 			remoteMtimePrecisionMs: remote.mtimePrecisionMs,
 		});
 		if (run.signal?.aborted) return { plan, execution: null };
-		if ((await run.beforeExecute?.(plan)) === false) {
+		const context: PlanContext = {
+			local: localListed,
+			remote: remoteListed,
+			stateFiles,
+		};
+		if ((await run.beforeExecute?.(plan, context)) === false) {
 			return { plan, execution: null };
 		}
 		const execution = await executePlan(plan, {
@@ -146,4 +169,10 @@ export class SyncEngine {
 			return true;
 		});
 	}
+}
+
+function countStateFiles(state: SyncState): number {
+	let n = 0;
+	for (const _ of state.entries()) n++;
+	return n;
 }
