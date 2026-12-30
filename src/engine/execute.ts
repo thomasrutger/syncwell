@@ -16,10 +16,16 @@
  *   copy, a link or a keep-both conflict, never to a deletion.
  * - A failing action is reported and retried by the next sync; the other
  *   actions still run. Actions inside a folder whose rename or creation
- *   failed are skipped. Errors that affect the whole backend (offline, busy,
+ *   failed are skipped, and so is the `forget` of a state record whose
+ *   replacing action did not complete, so the record survives for the retry.
+ * - A downloaded file is stat'ed after writing; if it no longer matches what
+ *   was written (edited meanwhile) it is not recorded as synced. Errors that affect the whole backend (offline, busy,
  *   rate limited, bad credentials) and state save errors abort the run
  *   cleanly instead.
- * - Folder deletes with `onlyIfEmpty` only delete empty folders.
+ * - Folder deletes with `onlyIfEmpty` only delete empty folders: checked by
+ *   listing, then again by the backend (`DeleteOptions.onlyIfEmpty`) right
+ *   before deleting. Without an atomic backend check, a child created in
+ *   that last short window goes to the trash with the folder.
  * - Conflicts are delegated to a {@link ConflictResolver}; the default keeps
  *   both sides untouched and reports the conflict as pending.
  */
@@ -29,8 +35,10 @@ import {
 	type Backend,
 	ConflictError,
 	type Entry,
+	matchesExpected,
 	NetworkError,
 	NotFoundError,
+	pathKey,
 	RateLimitError,
 	type Snapshot,
 } from "../backends/backend";
@@ -163,6 +171,10 @@ type Outcome =
 
 const DONE: Outcome = { type: "done", updates: [] };
 
+function notEmpty(detail: string): Outcome {
+	return { type: "skipped", reason: "not-empty", detail };
+}
+
 /**
  * Applies `plan` in order and returns what happened. Backend errors never
  * reject; they are reported in the result. The state is flushed at the end,
@@ -178,8 +190,10 @@ export async function executePlan(
 class Executor {
 	private readonly backends: Record<Side, Backend>;
 	private readonly resolver: ConflictResolver;
-	/** Paths (per side) whose rename or creation failed. */
+	/** Path keys (per side) of folders whose rename or creation failed. */
 	private readonly blocked: Record<Side, string[]> = { local: [], remote: [] };
+	/** Path keys of actions that failed, were blocked or were skipped. */
+	private readonly unfinished = new Set<string>();
 	/** Entries returned by file renames, by side and new path. */
 	private readonly renamed: Record<Side, Map<string, Entry>> = {
 		local: new Map(),
@@ -218,6 +232,7 @@ class Executor {
 					break;
 				}
 				if (this.isBlocked(action)) {
+					this.markUnfinished(action);
 					result.failed.push({ action, reason: "dependency" });
 				} else {
 					let outcome: Outcome | undefined;
@@ -229,6 +244,7 @@ class Executor {
 							break;
 						}
 						this.block(action);
+						this.markUnfinished(action);
 						result.failed.push({
 							action,
 							reason: error instanceof ConflictError ? "changed" : "error",
@@ -239,6 +255,7 @@ class Executor {
 						result.completed[action.type]++;
 						await this.update(outcome.updates);
 					} else if (outcome?.type === "skipped") {
+						this.markUnfinished(action);
 						result.skipped.push({
 							action,
 							reason: outcome.reason,
@@ -249,16 +266,22 @@ class Executor {
 						}
 					}
 				}
-				onProgress?.(++done, plan.length);
+				done++;
+				try {
+					onProgress?.(done, plan.length);
+				} catch {
+					// A broken progress display must not affect the sync.
+				}
 			}
 		} catch (error) {
 			if (!(error instanceof StateError)) throw error;
 			result.aborted = { error: error.error };
-		}
-		try {
-			await state.flush();
-		} catch (error) {
-			result.aborted ??= { error };
+		} finally {
+			try {
+				await state.flush();
+			} catch (error) {
+				result.aborted ??= { error };
+			}
 		}
 		return result;
 	}
@@ -346,12 +369,36 @@ class Executor {
 			mtime: sourceEntry.mtime,
 			expected: target ? this.expected(to, target) : null,
 		});
+		await this.verifyWritten(to, path, data.byteLength, written);
 		const copied = snapshotOf(sourceEntry);
 		const file: SyncedFile =
 			from === "local"
 				? { local: copied, remote: snapshotOf(written) }
 				: { local: snapshotOf(written), remote: copied };
 		return { type: "done", updates: [{ type: "set", path, file }] };
+	}
+
+	/**
+	 * Checks that the written file is still what was written, so an edit made
+	 * right after the write is not recorded as synced. Locally (cheap) the
+	 * file is stat'ed again; remotely only the returned size is checked.
+	 * @throws ConflictError if it differs; the state is then left as it was,
+	 *   so the next sync sees the file as changed.
+	 */
+	private async verifyWritten(
+		side: Side,
+		path: string,
+		size: number,
+		written: Entry,
+	): Promise<void> {
+		let ok = written.size === size;
+		if (ok && side === "local") {
+			const now = await this.backends.local.stat(path);
+			ok = matchesExpected(now, snapshotOf(written));
+		}
+		if (!ok) {
+			throw new ConflictError(`${path} changed while it was being written`);
+		}
 	}
 
 	private async conflict(action: ConflictAction): Promise<Outcome> {
@@ -385,12 +432,21 @@ class Executor {
 					throw error;
 				}
 				if (children.length > 0) {
-					return {
-						type: "skipped",
-						reason: "not-empty",
-						detail: `${children.length} entries remain`,
-					};
+					return notEmpty(`${children.length} entries remain`);
 				}
+				// The backend checks again right before deleting. Backends
+				// without an atomic check leave a short window in which a
+				// child created meanwhile is trashed with the folder (it
+				// stays recoverable from the trash).
+				try {
+					await backend.delete(entry.path, { onlyIfEmpty: true });
+				} catch (error) {
+					if (error instanceof ConflictError) {
+						return notEmpty("entries appeared before deleting");
+					}
+					throw error;
+				}
+				return DONE;
 			}
 			await backend.delete(entry.path);
 			return DONE;
@@ -420,31 +476,36 @@ class Executor {
 	/** Records the folders later actions depend on after a failed action. */
 	private block(action: PlanAction): void {
 		if (action.type === "rename" && action.kind === "folder") {
-			this.blocked[action.side].push(action.from, action.to);
+			this.blocked[action.side].push(pathKey(action.from), pathKey(action.to));
 		} else if (action.type === "mkdir") {
-			this.blocked[action.side].push(action.path);
+			this.blocked[action.side].push(pathKey(action.path));
 		}
 	}
 
+	/**
+	 * Remembers an action that did not complete, so the `forget` of a state
+	 * record it supersedes (e.g. the old name of a renamed file) is skipped
+	 * and the record stays for the next sync.
+	 */
+	private markUnfinished(action: PlanAction): void {
+		for (const path of actionPaths(action)) this.unfinished.add(pathKey(path));
+	}
+
 	private isBlocked(action: PlanAction): boolean {
-		const paths: [Side, string][] = [];
-		switch (action.type) {
-			case "rename":
-				paths.push([action.side, action.from], [action.side, action.to]);
-				break;
-			case "mkdir":
-			case "delete":
-				paths.push([action.side, action.path]);
-				break;
-			case "forget":
-				return false;
-			default:
-				paths.push(["local", action.path], ["remote", action.path]);
+		const sides: readonly Side[] =
+			"side" in action ? [action.side] : ["local", "remote"];
+		const keys = actionPaths(action).map(pathKey);
+		if (action.type === "forget" && this.unfinished.has(keys[0] as string)) {
+			return true;
 		}
-		return paths.some(([side, path]) =>
-			this.blocked[side].some(
-				(prefix) => path !== prefix && path.startsWith(`${prefix}/`),
+		return sides.some((side) =>
+			this.blocked[side].some((prefix) =>
+				keys.some((key) => key.startsWith(`${prefix}/`)),
 			),
 		);
 	}
+}
+
+function actionPaths(action: PlanAction): string[] {
+	return action.type === "rename" ? [action.from, action.to] : [action.path];
 }

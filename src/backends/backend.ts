@@ -81,6 +81,17 @@ export interface PreconditionOptions {
 	expected?: Snapshot;
 }
 
+/** Options for {@link Backend.delete}. */
+export interface DeleteOptions extends PreconditionOptions {
+	/**
+	 * Only delete a folder if it has no children; otherwise throw a
+	 * {@link ConflictError}. Backends check this right before deleting;
+	 * where the storage has no atomic "delete if empty", a child created
+	 * between that check and the delete is trashed with the folder.
+	 */
+	onlyIfEmpty?: boolean;
+}
+
 /**
  * A single change reported by {@link Backend.changesSince}. A folder change
  * covers its whole subtree: `deleted` of a folder means every descendant is
@@ -171,9 +182,10 @@ export interface Backend {
 	 * Deletes a file or folder (recursively). Backends must move it to their
 	 * trash where one exists rather than deleting it permanently. Resolves if
 	 * nothing exists at `path`, so retries and racing deletes are safe.
-	 * @throws ConflictError if the file does not match `options.expected`.
+	 * @throws ConflictError if the file does not match `options.expected`,
+	 *   or `options.onlyIfEmpty` is set and the folder has children.
 	 */
-	delete(path: string, options?: PreconditionOptions): Promise<void>;
+	delete(path: string, options?: DeleteOptions): Promise<void>;
 
 	/**
 	 * Verifies that the backend is reachable and the credentials work.

@@ -1,6 +1,7 @@
 /**
  * One sync run: list both sides, plan, execute. {@link SyncEngine} makes
- * sure only one run is active at a time.
+ * sure only one run per vault is active at a time, also across engine
+ * instances (see {@link SyncEngineOptions.lockKey}).
  */
 
 import {
@@ -17,6 +18,9 @@ import {
 import type { IgnoreMatcher } from "./ignore";
 import { type PlanAction, planSync } from "./plan";
 import type { SyncState } from "./state";
+
+/** Lock keys of the syncs running in this process. */
+const running = new Set<unknown>();
 
 /** Thrown by {@link SyncEngine.sync} while another sync is running. */
 export class SyncInProgressError extends Error {
@@ -36,6 +40,12 @@ export interface SyncEngineOptions {
 	ignore?: IgnoreMatcher;
 	/** Handles `conflict` actions; default keeps them pending. */
 	conflictResolver?: ConflictResolver;
+	/**
+	 * Identifies what the single-flight lock protects; engines with the same
+	 * key never sync at the same time. Pass the state file path (one per
+	 * vault). Default: the {@link state} object.
+	 */
+	lockKey?: string;
 }
 
 /** Options for one {@link SyncEngine.sync} run. */
@@ -61,15 +71,17 @@ export interface SyncResult {
 	execution: ExecuteResult | null;
 }
 
-/** Runs syncs between two backends, one at a time. */
+/** Runs syncs between two backends, one at a time per lock key. */
 export class SyncEngine {
-	private running = false;
+	private readonly lockKey: unknown;
 
-	constructor(private readonly options: SyncEngineOptions) {}
+	constructor(private readonly options: SyncEngineOptions) {
+		this.lockKey = options.lockKey ?? options.state;
+	}
 
-	/** Whether a sync is currently running. */
+	/** Whether a sync with this engine's lock key is currently running. */
 	get isRunning(): boolean {
-		return this.running;
+		return running.has(this.lockKey);
 	}
 
 	/**
@@ -79,12 +91,12 @@ export class SyncEngine {
 	 * @throws SyncInProgressError if another sync is running.
 	 */
 	async sync(run: SyncRunOptions = {}): Promise<SyncResult> {
-		if (this.running) throw new SyncInProgressError();
-		this.running = true;
+		if (running.has(this.lockKey)) throw new SyncInProgressError();
+		running.add(this.lockKey);
 		try {
 			return await this.doSync(run);
 		} finally {
-			this.running = false;
+			running.delete(this.lockKey);
 		}
 	}
 

@@ -269,6 +269,116 @@ describe("executePlan", () => {
 		expect(ctx.remote.calls("write")).toBe(4);
 	});
 
+	it("keeps the state of a failed folder rename for the next sync", async () => {
+		const { local, remote, state, engine } = await synced();
+		await remote.rename("dir", "Dir");
+		local.failNext("rename", new OtherBackendError("locked"));
+
+		const { execution } = await engine.sync();
+
+		expect(
+			execution?.failed.map((f) => `${f.reason} ${types([f.action])[0]}`),
+		).toEqual([
+			"error rename local Dir",
+			"dependency link Dir/c.md",
+			"dependency forget dir/c.md",
+		]);
+		expect(state.get("dir/c.md")).toBeDefined();
+
+		// Retried as the same rename, not undone on the remote.
+		const retry = await engine.sync();
+		expect(types(retry.plan)).toEqual([
+			"rename local Dir",
+			"link Dir/c.md",
+			"forget dir/c.md",
+		]);
+		expect(retry.execution?.failed).toEqual([]);
+		expect(Object.keys(await contents(local))).toContain("Dir/c.md");
+		expect(state.get("dir/c.md")).toBeUndefined();
+		expect((await engine.sync()).plan).toEqual([]);
+	});
+
+	it("keeps the old record when the transfer under a new name fails", async () => {
+		const { local, remote, state, engine } = await synced();
+		await local.rename("a.md", "A.md");
+		await put(local, "A.md", "A2");
+		remote.failNext("write", new OtherBackendError("disk full"));
+
+		const { execution } = await engine.sync();
+
+		expect(
+			execution?.failed.map((f) => `${f.reason} ${types([f.action])[0]}`),
+		).toEqual(["error upload A.md", "dependency forget a.md"]);
+		expect(state.get("a.md")).toBeDefined();
+		await engine.sync();
+		expect(await contents(remote)).toMatchObject({ "A.md": "A2" });
+		expect(remote.trash).toEqual([]);
+	});
+
+	it("does not record a downloaded file that changed right after writing", async () => {
+		const { local, remote, state, engine } = await synced();
+		await put(remote, "b.md", "B2");
+		const before = state.get("b.md");
+		const write = local.write.bind(local);
+		local.write = async (path, data, options) => {
+			const entry = await write(path, data, options);
+			await write(path, bytes("user edit"), { mtime: options.mtime + 7000 });
+			return entry;
+		};
+
+		const { execution } = await engine.sync();
+
+		expect(execution?.failed).toEqual([
+			expect.objectContaining({
+				reason: "changed",
+				action: expect.objectContaining({ type: "download", path: "b.md" }),
+			}),
+		]);
+		expect(state.get("b.md")).toEqual(before);
+		// The edit is seen next time and kept, not overwritten.
+		const next = await engine.sync();
+		expect(next.execution?.pendingConflicts.map((c) => c.path)).toEqual([
+			"b.md",
+		]);
+		expect((await contents(local))["b.md"]).toBe("user edit");
+	});
+
+	it("does not trash a folder that gets a child right before deleting", async () => {
+		const { local, remote, engine } = await synced();
+		await local.delete("dir");
+		const list = remote.list.bind(remote);
+		const { execution } = await engine.sync({
+			beforeExecute: () => {
+				// The executor's own check sees an empty folder; a child
+				// appears just before the delete itself.
+				remote.list = async (folder) => {
+					const entries = await list(folder);
+					await put(remote, "dir/late.md", "late");
+					return entries.filter((e) => e.path !== "dir/late.md");
+				};
+				return true;
+			},
+		});
+		expect(execution?.skipped).toEqual([
+			expect.objectContaining({ reason: "not-empty" }),
+		]);
+		expect(remote.trash.map((t) => t.entry.path)).toEqual(["dir/c.md"]);
+		expect((await contents(remote))["dir/late.md"]).toBe("late");
+	});
+
+	it("ignores progress callback errors and still saves the state", async () => {
+		const { local, persistence, engine } = await setup();
+		await put(local, "a.md", "A");
+		await put(local, "b.md", "B");
+		const { execution } = await engine.sync({
+			onProgress: () => {
+				throw new Error("UI gone");
+			},
+		});
+		expect(execution?.completed.upload).toBe(2);
+		expect(JSON.parse(persistence.saved ?? "{}").files).toHaveProperty("b.md");
+	});
+
 	it("deletes folders only when empty", async () => {
 		const { local, remote, engine } = await synced();
 		await local.delete("dir");
@@ -471,14 +581,31 @@ describe("crash safety", () => {
 });
 
 describe("SyncEngine", () => {
+	it("shares the lock between engines with the same lock key", async () => {
+		const { local, remote, state } = await setup();
+		await put(local, "a.md", "A");
+		remote.setDelay("write", 5);
+		const options = { local, remote, state, lockKey: "vault/state.json" };
+		const first = new SyncEngine(options).sync();
+		const other = new SyncEngine(options);
+		expect(other.isRunning).toBe(true);
+		await expect(other.sync()).rejects.toBeInstanceOf(SyncInProgressError);
+		await first;
+		expect(other.isRunning).toBe(false);
+	});
+
 	it("runs only one sync at a time", async () => {
-		const { local, remote, engine } = await setup();
+		const { local, remote, state, engine } = await setup();
 		await put(local, "a.md", "A");
 		remote.setDelay("write", 5);
 
 		const first = engine.sync();
 		expect(engine.isRunning).toBe(true);
 		await expect(engine.sync()).rejects.toBeInstanceOf(SyncInProgressError);
+		// Another engine on the same state object shares the lock by default.
+		await expect(
+			new SyncEngine({ local, remote, state }).sync(),
+		).rejects.toBeInstanceOf(SyncInProgressError);
 		await first;
 		expect(engine.isRunning).toBe(false);
 		expect(remote.calls("write")).toBe(1);
