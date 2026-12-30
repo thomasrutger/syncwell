@@ -1,0 +1,111 @@
+# Syncwell
+
+Free, fully open-source two-way vault sync for [Obsidian](https://obsidian.md), with pluggable storage backends. No paid tiers, no accounts, no servers of our own.
+
+First backend: **Infomaniak kDrive**.
+
+> **Status:** early development. Not ready for real vaults yet. Test on a copy of your vault only.
+
+> Syncwell is an independent project and is not affiliated with Obsidian or Infomaniak.
+
+## Why
+
+- **Your storage, your files.** Syncwell syncs your vault directly with storage you already pay for or control.
+- **Fully open source.** Every feature is Apache 2.0. There is no "pro" edition and nothing is held back.
+- **Pluggable backends.** One sync engine, many storage services. Adding a backend means implementing a small, well-defined interface.
+- **Safety first.** Sync bugs lose notes. Syncwell prefers keeping both versions over guessing, and never permanently deletes anything.
+
+## Features
+
+Planned for the first release:
+
+- Two-way sync between a vault and a remote folder
+- Works on desktop and mobile (Android, iOS)
+- Sync on startup, on an interval, or manually
+- Conflict handling that **keeps both versions** (`note.conflict-<device>-<date>.md`); nothing is silently overwritten
+- Deletions go to the Obsidian trash locally and to the backend's trash remotely
+- **Dry-run mode**: show what a sync would do without changing anything
+- **Safety brake**: stop and ask when a sync would delete or overwrite an unusual number of files
+- Configurable ignore rules (by default `.obsidian/workspace*.json` and Syncwell's own settings, which contain your credentials, are never synced)
+
+## Backends
+
+| Backend | Status | Notes |
+|---|---|---|
+| Infomaniak kDrive | 🚧 in progress | Uses the kDrive REST API with a personal API token. Works on plans without WebDAV access (e.g. my kSuite). |
+
+Ideas for later: WebDAV, S3-compatible storage, local folder (for testing).
+
+## Installation
+
+Syncwell is not yet in the Obsidian community plugin list. Until then, install it with [BRAT](https://github.com/TfTHacker/obsidian42-brat):
+
+1. Install and enable **BRAT** from Settings → Community plugins.
+2. In BRAT, choose **Add beta plugin** and enter this repository's URL.
+3. Enable **Syncwell** under Settings → Community plugins.
+
+### Manual installation
+
+Download `main.js`, `manifest.json` and `styles.css` from the latest release and copy them to:
+
+```
+<your vault>/.obsidian/plugins/syncwell/
+```
+
+Then restart Obsidian and enable Syncwell under Settings → Community plugins.
+
+## Setup: Infomaniak kDrive
+
+1. Find your **kDrive ID**: open kDrive in your browser; it is the number after `/drive/` in the URL.
+2. Create an **API token** in the Infomaniak Manager (Profile → Developer → API tokens) with the **kDrive** scope. This is *not* an application password.
+3. In Obsidian, open Settings → Syncwell, choose **kDrive**, and enter the kDrive ID, the API token and the remote folder to sync with (e.g. `/Private/notes`).
+4. Run a **dry run** first and check the planned changes before your first real sync.
+
+## How it works
+
+Syncwell keeps a small local record of the state of every file after each successful sync. On the next sync it compares three things per file (the local file, the remote file, and the last synced state) to decide whether a file was created, changed or deleted, and on which side:
+
+| Local | Remote | Action |
+|---|---|---|
+| changed | unchanged | upload |
+| unchanged | changed | download |
+| changed | changed | conflict: keep both |
+| deleted | unchanged | delete remotely (to trash) |
+| unchanged | deleted | delete locally (to trash) |
+| deleted | changed | restore the remote version |
+| changed | deleted | re-upload the local version |
+
+When in doubt, Syncwell keeps data rather than deleting it.
+
+## Architecture
+
+```
+src/
+  main.ts            Obsidian plugin entry point and commands
+  settings.ts        Settings tab
+  engine/            Backend-independent sync engine (state, diffing, conflicts, safety checks)
+  backends/
+    backend.ts       Backend interface
+    kdrive/          Infomaniak kDrive backend
+```
+
+A backend implements a small interface (`list`, `stat`, `read`, `write`, `mkdir`, `rename`, `delete`, and optionally `changesSince` for faster syncs). The engine never talks to a storage service directly.
+
+## Development
+
+```bash
+npm install
+npm run dev     # build and watch
+npm run build   # production build
+npm test        # run tests
+```
+
+To try a development build, link or copy the build output into a **test vault's** `.obsidian/plugins/syncwell/` folder and point the plugin at a **test folder** on your storage.
+
+## Contributing
+
+Contributions are welcome, especially new backends. Please open an issue first for larger changes. Every contribution is accepted under the Apache 2.0 license; there is no CLA.
+
+## License
+
+[Apache License 2.0](LICENSE)
