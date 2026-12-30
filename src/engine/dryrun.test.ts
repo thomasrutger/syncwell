@@ -178,6 +178,64 @@ describe("summarisePlan", () => {
 		);
 	});
 
+	it.each([
+		[
+			"first-sync",
+			"local",
+			"on both sides, not synced before; vault version saved as conflict copy",
+		],
+		[
+			"kind-mismatch",
+			"remote",
+			"file on one side, folder on the other; remote version saved as conflict copy",
+		],
+		[
+			"name-collision",
+			"remote",
+			"name differs only in case or accents from another; remote version saved as conflict copy",
+		],
+	] as const)(
+		"describes %s conflicts (copy on %s)",
+		(reason, copySide, detail) => {
+			const summary = summarisePlan([
+				{
+					type: "conflict",
+					path: "n.md",
+					reason,
+					copySide,
+					local: copySide === "local" ? file("n.md") : null,
+					remote: copySide === "remote" ? file("n.md") : null,
+					mayBeIdentical: false,
+				},
+			]);
+			expect(summary.sections.find((s) => s.id === "conflict")?.items).toEqual([
+				{ path: "n.md", detail },
+			]);
+		},
+	);
+
+	it("labels deletes from onlyIfEmpty", () => {
+		const summary = summarisePlan([
+			{
+				type: "delete",
+				side: "remote",
+				kind: "folder",
+				path: "f",
+				entry: folder("f"),
+				trash: true,
+				onlyIfEmpty: false,
+			},
+		]);
+		expect(
+			summary.sections.find((s) => s.id === "delete-remote")?.items,
+		).toEqual([{ path: "f", detail: "folder" }]);
+	});
+
+	it("rejects unknown plan actions", () => {
+		const bogus = { type: "explode", path: "x" } as unknown as PlanAction;
+		expect(() => summarisePlan([bogus])).toThrow(/unknown plan action/);
+	});
+
 	it("does not mutate the plan", () => {
 		const plan: PlanAction[] = [
 			{

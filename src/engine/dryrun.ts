@@ -141,6 +141,12 @@ export function summarisePlan(plan: readonly PlanAction[]): DryRunSummary {
 			case "forget":
 				forgotten++;
 				break;
+			default: {
+				const unknown: never = action;
+				throw new Error(
+					`Dry run: unknown plan action ${JSON.stringify(unknown)}`,
+				);
+			}
 		}
 	}
 
@@ -201,7 +207,8 @@ export function sideLabel(side: Side): string {
 }
 
 function deleteDetail(action: DeleteAction): string | undefined {
-	return action.kind === "folder" ? "folder, only if empty" : undefined;
+	if (action.onlyIfEmpty) return `${action.kind}, only if empty`;
+	return action.kind === "folder" ? "folder" : undefined;
 }
 
 function conflictDetail(action: ConflictAction): string {

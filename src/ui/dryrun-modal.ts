@@ -1,4 +1,4 @@
-import { type App, Modal } from "obsidian";
+import { type App, Modal, Notice } from "obsidian";
 import {
 	type DryRunSummary,
 	dryRunHeadline,
@@ -64,13 +64,21 @@ export class DryRunModal extends Modal {
 		if (this.summary.totalChanges > 0) {
 			const copy = buttons.createEl("button", { text: "Copy as text" });
 			copy.addEventListener("click", () => {
-				void navigator.clipboard
-					?.writeText(formatDryRunSummary(this.summary))
-					.catch(() => undefined);
+				void this.copySummary();
 			});
 		}
 		const close = buttons.createEl("button", { cls: "mod-cta", text: "Close" });
 		close.addEventListener("click", () => this.close());
+	}
+
+	private async copySummary(): Promise<void> {
+		try {
+			if (!navigator.clipboard) throw new Error("Clipboard unavailable");
+			await navigator.clipboard.writeText(formatDryRunSummary(this.summary));
+			new Notice("Dry run copied");
+		} catch {
+			new Notice("Could not copy to clipboard");
+		}
 	}
 
 	onClose(): void {
