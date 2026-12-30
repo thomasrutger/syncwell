@@ -5,26 +5,39 @@
  * services (kDrive, ...), the local vault and the in-memory test backend all
  * implement it, so nothing here may depend on a particular storage service.
  *
- * All paths are vault-relative and normalised with {@link normalisePath}:
+ * Paths are vault-relative and normalised with {@link normalisePath}:
  * `/`-separated, Unicode NFC, no leading or trailing slash. The root folder is
- * the empty string `""`.
+ * the empty string `""`. Backend methods require already-normalised paths;
+ * callers normalise. Paths are case-preserving and compared exactly; use
+ * {@link pathKey} to detect names that collide on case-insensitive storage.
  */
 
 /** Whether an entry is a file or a folder. */
 export type EntryKind = "file" | "folder";
 
-/** A file or folder as seen by a backend. */
+/**
+ * A file or folder as seen by a backend.
+ *
+ * Change detection: a file changed if its `revision` differs (when both
+ * values have one) or otherwise if its `size` or `mtime` differs. Folder
+ * `size`, `mtime` and `revision` are not meaningful for diffing.
+ */
 export interface Entry {
 	/** Normalised vault-relative path. */
 	path: string;
 	kind: EntryKind;
 	/** Size in bytes; `0` for folders. */
 	size: number;
-	/** Last modification time in milliseconds since the Unix epoch. */
+	/**
+	 * Last modification time in milliseconds since the Unix epoch, exactly as
+	 * the backend reports it (possibly rounded, see
+	 * {@link Backend.mtimePrecisionMs}).
+	 */
 	mtime: number;
 	/**
-	 * Backend-specific revision or etag that changes whenever the content
-	 * changes. Omitted when the backend has none.
+	 * Opaque revision or etag that the backend changes whenever the content
+	 * changes. Only comparable to values from the same backend. Omit it rather
+	 * than use a client-settable value such as an uploaded modification time.
 	 */
 	revision?: string;
 	/** Content hash, if the backend provides one (e.g. `"sha256:..."`). */
@@ -33,25 +46,55 @@ export interface Entry {
 	id?: string;
 }
 
+/** The state of a file the engine last saw, used as a precondition. */
+export interface Snapshot {
+	revision?: string;
+	size: number;
+	mtime: number;
+}
+
+/**
+ * Optimistic-concurrency precondition: a {@link Snapshot} the current file
+ * must still match, or `null` meaning nothing may exist at the path.
+ */
+export type Expected = Snapshot | null;
+
 /** Options for {@link Backend.write}. */
 export interface WriteOptions {
 	/** Modification time to record, in milliseconds since the Unix epoch. */
 	mtime: number;
 	/**
-	 * Only overwrite if the current revision equals this value; otherwise
-	 * throw a {@link ConflictError}. Ignored by backends without revisions.
+	 * Precondition checked before writing; on mismatch the write throws a
+	 * {@link ConflictError}. Every backend must check it (with
+	 * {@link matchesExpected}, at least as stat-then-write) and never ignore
+	 * it. `null` means create-only. Omit it for an unconditional write.
 	 */
-	expectedRevision?: string;
+	expected?: Expected;
 }
 
-/** A single change reported by {@link Backend.changesSince}. */
+/** Options for {@link Backend.rename} and {@link Backend.delete}. */
+export interface PreconditionOptions {
+	/**
+	 * Snapshot the file at the source path must still match; otherwise throw
+	 * a {@link ConflictError}. Only meaningful for files.
+	 */
+	expected?: Snapshot;
+}
+
+/**
+ * A single change reported by {@link Backend.changesSince}. A folder change
+ * covers its whole subtree: `deleted` of a folder means every descendant is
+ * gone, and `moved` of a folder moves every descendant along with it.
+ */
 export type Change =
 	| { type: "changed"; entry: Entry }
-	| { type: "deleted"; path: string; kind: EntryKind };
+	| { type: "deleted"; path: string; kind: EntryKind }
+	/** `entry.path` is the new path. */
+	| { type: "moved"; from: string; entry: Entry };
 
 /** Result of {@link Backend.changesSince}. */
 export type ChangesResult =
-	/** The changes since the given cursor, and the cursor to use next time. */
+	/** All changes since the given cursor, and the cursor to use next time. */
 	| { type: "changes"; changes: Change[]; cursor: string }
 	/** The cursor is unknown or expired; the engine must do a full listing. */
 	| { type: "reset" };
@@ -62,12 +105,28 @@ export type ChangesResult =
  */
 export interface Backend {
 	/**
+	 * Granularity of reported `mtime` values in milliseconds (e.g. `1000` when
+	 * the backend stores seconds). The engine compares mtimes from different
+	 * backends with this tolerance.
+	 */
+	readonly mtimePrecisionMs: number;
+
+	/**
 	 * Lists the direct children of a folder (not recursive).
 	 * @throws NotFoundError if the folder does not exist.
 	 */
 	list(folder: string): Promise<Entry[]>;
 
-	/** Returns the entry at `path`, or `null` if nothing exists there. */
+	/**
+	 * Optional fast path: lists every entry below the root, recursively,
+	 * excluding the root itself. Use {@link listTree} rather than calling it.
+	 */
+	listAll?(): Promise<Entry[]>;
+
+	/**
+	 * Returns the entry at `path`, or `null` if nothing exists there.
+	 * `stat("")` returns the root folder.
+	 */
 	stat(path: string): Promise<Entry | null>;
 
 	/**
@@ -77,11 +136,13 @@ export interface Backend {
 	read(path: string): Promise<ArrayBuffer>;
 
 	/**
-	 * Creates or overwrites a file and returns the resulting entry. The parent
-	 * folder must already exist.
+	 * Creates or overwrites a file and returns the resulting entry, with
+	 * `mtime` as the backend will report it later (rounded if needed). The
+	 * engine stores this returned entry, not the requested `options.mtime`.
+	 * The parent folder must already exist.
 	 * @throws NotFoundError if the parent folder does not exist.
-	 * @throws ConflictError if a folder exists at `path`, or the current
-	 *   revision does not match `options.expectedRevision`.
+	 * @throws ConflictError if a folder exists at `path`, or the current state
+	 *   does not match `options.expected`.
 	 */
 	write(path: string, data: ArrayBuffer, options: WriteOptions): Promise<Entry>;
 
@@ -93,19 +154,26 @@ export interface Backend {
 	mkdir(path: string): Promise<Entry>;
 
 	/**
-	 * Moves a file or folder and returns the entry at its new path. The target
-	 * parent folder must already exist.
+	 * Moves a file or folder (with its subtree) and returns the entry at its
+	 * new path. The target parent folder must already exist. A rename that
+	 * only changes case must succeed, also on case-insensitive storage.
 	 * @throws NotFoundError if `from` or the target parent does not exist.
-	 * @throws ConflictError if something already exists at `to`.
+	 * @throws ConflictError if something else already exists at `to`, or
+	 *   `from` does not match `options.expected`.
 	 */
-	rename(from: string, to: string): Promise<Entry>;
+	rename(
+		from: string,
+		to: string,
+		options?: PreconditionOptions,
+	): Promise<Entry>;
 
 	/**
 	 * Deletes a file or folder (recursively). Backends must move it to their
-	 * trash where one exists rather than deleting it permanently.
-	 * @throws NotFoundError if nothing exists at `path`.
+	 * trash where one exists rather than deleting it permanently. Resolves if
+	 * nothing exists at `path`, so retries and racing deletes are safe.
+	 * @throws ConflictError if the file does not match `options.expected`.
 	 */
-	delete(path: string): Promise<void>;
+	delete(path: string, options?: PreconditionOptions): Promise<void>;
 
 	/**
 	 * Verifies that the backend is reachable and the credentials work.
@@ -114,15 +182,70 @@ export interface Backend {
 	checkConnection(): Promise<void>;
 
 	/**
-	 * Optional fast path: reports what changed since `cursor`. With `null`,
-	 * returns no changes and a cursor for the current state.
+	 * Optional fast path: reports what changed below the root since `cursor`.
+	 * With `null`, returns no changes and a cursor for the current state; the
+	 * engine calls this before a full listing so nothing made during the
+	 * listing is lost. The backend pages internally, returns the cursor only
+	 * after consuming everything, and filters out changes outside the root.
 	 */
 	changesSince?(cursor: string | null): Promise<ChangesResult>;
 }
 
+/**
+ * Returns whether `current` (from `stat`) satisfies a precondition: `null`
+ * requires that nothing exists; a snapshot requires the same `revision` when
+ * both have one, otherwise the same `size` and `mtime`.
+ */
+export function matchesExpected(
+	current: Entry | null,
+	expected: Expected,
+): boolean {
+	if (expected === null || current === null) {
+		return expected === current;
+	}
+	if (current.kind !== "file") {
+		return false;
+	}
+	if (expected.revision !== undefined && current.revision !== undefined) {
+		return expected.revision === current.revision;
+	}
+	return expected.size === current.size && expected.mtime === current.mtime;
+}
+
+/**
+ * Lists every entry below the root, using {@link Backend.listAll} when the
+ * backend has it and otherwise walking {@link Backend.list} folder by folder.
+ */
+export async function listTree(backend: Backend): Promise<Entry[]> {
+	if (backend.listAll) {
+		return backend.listAll();
+	}
+	const result: Entry[] = [];
+	const folders = [""];
+	for (
+		let folder = folders.pop();
+		folder !== undefined;
+		folder = folders.pop()
+	) {
+		for (const entry of await backend.list(folder)) {
+			result.push(entry);
+			if (entry.kind === "folder") {
+				folders.push(entry.path);
+			}
+		}
+	}
+	return result;
+}
+
 /** Discriminator for {@link BackendError}. */
 export type BackendErrorCode =
-	"not-found" | "conflict" | "auth" | "rate-limit" | "network" | "other";
+	| "not-found"
+	| "conflict"
+	| "auth"
+	| "rate-limit"
+	| "network"
+	| "invalid-path"
+	| "other";
 
 /** Base class of all errors thrown by backends. */
 export class BackendError extends Error {
@@ -147,7 +270,7 @@ export class NotFoundError extends BackendError {
 	}
 }
 
-/** The operation conflicts with the current state (exists, wrong revision). */
+/** The operation conflicts with the current state (exists, precondition). */
 export class ConflictError extends BackendError {
 	declare readonly code: "conflict";
 	constructor(message: string, options?: { cause?: unknown }) {
@@ -184,6 +307,14 @@ export class NetworkError extends BackendError {
 	}
 }
 
+/** A path is invalid (e.g. contains `..`). */
+export class InvalidPathError extends BackendError {
+	declare readonly code: "invalid-path";
+	constructor(message: string, options?: { cause?: unknown }) {
+		super("invalid-path", message, options);
+	}
+}
+
 /** Any other backend failure. */
 export class OtherBackendError extends BackendError {
 	declare readonly code: "other";
@@ -195,8 +326,8 @@ export class OtherBackendError extends BackendError {
 /**
  * Normalises a vault-relative path: converts to Unicode NFC, collapses
  * repeated slashes, drops `.` segments and leading/trailing slashes.
- * The root folder normalises to `""`.
- * @throws Error if the path contains a `..` segment.
+ * Backslashes are ordinary name characters. The root normalises to `""`.
+ * @throws InvalidPathError if the path contains a `..` segment.
  */
 export function normalisePath(path: string): string {
 	const segments = path
@@ -204,9 +335,17 @@ export function normalisePath(path: string): string {
 		.split("/")
 		.filter((s) => s !== "" && s !== ".");
 	if (segments.includes("..")) {
-		throw new Error(`Invalid path (contains ".."): ${path}`);
+		throw new InvalidPathError(`Invalid path (contains ".."): ${path}`);
 	}
 	return segments.join("/");
+}
+
+/**
+ * Returns a case-insensitive key for a path, so the engine can detect paths
+ * that would collide on case-insensitive storage.
+ */
+export function pathKey(path: string): string {
+	return normalisePath(path).toLowerCase();
 }
 
 /** Joins path parts and normalises the result. */
