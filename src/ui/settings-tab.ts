@@ -92,6 +92,15 @@ export class SyncwellSettingTab extends PluginSettingTab {
 			MAX_SYNC_INTERVAL_MINUTES,
 		);
 		new Setting(containerEl)
+			.setName("Sync on file changes")
+			.setDesc("Sync automatically a short while after you stop editing files.")
+			.addToggle((toggle) =>
+				toggle.setValue(settings.syncOnFileChange).onChange(async (value) => {
+					settings.syncOnFileChange = value;
+					await this.host.saveSettings();
+				}),
+			);
+		new Setting(containerEl)
 			.setName("Device name")
 			.setDesc(
 				"Used in the names of conflict copies (note.conflict-<device>-<date>.md). Letters, digits, - and _ only.",
