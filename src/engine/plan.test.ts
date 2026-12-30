@@ -127,6 +127,7 @@ describe("planSync: README table", () => {
 				path: "note.md",
 				entry: L0,
 				trash: true,
+				onlyIfEmpty: false,
 			},
 		]);
 	});
@@ -141,10 +142,37 @@ describe("planSync: README table", () => {
 		expect(summary(plan([local], [remote], STATE))).toEqual(["link note.md"]);
 	});
 
-	it("links rather than conflicts when both changed with equal size and mtime", () => {
-		const local = file("note.md", { size: 20, mtime: 9400 });
-		const remote = file("note.md", { size: 20, mtime: 9000, revision: "r9" });
-		expect(summary(plan([local], [remote], STATE))).toEqual(["link note.md"]);
+	it.each([
+		["no hashes", {}, {}],
+		["one hash", { hash: "sha256:x" }, {}],
+		["hashes of different algorithms", { hash: "md5:x" }, { hash: "sha256:x" }],
+	])(
+		"conflicts when both changed to equal size and mtime with %s",
+		(_n, lh, rh) => {
+			// A checkbox toggled on two devices within the same remote second.
+			const local = file("note.md", { size: 20, mtime: 9400, ...lh });
+			const remote = file("note.md", {
+				size: 20,
+				mtime: 9000,
+				revision: "r9",
+				...rh,
+			});
+			expect(plan([local], [remote], STATE)).toEqual([
+				{
+					type: "conflict",
+					path: "note.md",
+					reason: "both-changed",
+					copySide: "local",
+					local,
+					remote,
+					mayBeIdentical: true,
+				},
+			]);
+		},
+	);
+
+	it("does not flag both-changed files of different size as maybe identical", () => {
+		expect(plan([L1], [R1], STATE)[0]).toMatchObject({ mayBeIdentical: false });
 	});
 });
 
@@ -459,5 +487,94 @@ describe("planSync: guarantees", () => {
 			[file("a", { size: 1 }), folder("d"), file("d/e")],
 		);
 		expect(actions.some((a) => a.type === "delete")).toBe(false);
+	});
+});
+
+describe("planSync: name collisions on the source side", () => {
+	it("copies only one of two new case variants of a file", () => {
+		expect(summary(plan([file("Note.md"), file("note.md")], []))).toEqual([
+			"upload Note.md (new)",
+			"conflict note.md (name-collision, copy local)",
+		]);
+	});
+
+	it("prefers the variant with a state record", () => {
+		const n = file("note.md");
+		expect(
+			summary(
+				plan([], [file("Note.md"), file("note.md", { size: 1 })], {
+					"note.md": synced(n, n),
+				}),
+			),
+		).toEqual([
+			"conflict Note.md (name-collision, copy remote)",
+			"download note.md (restore)",
+		]);
+	});
+
+	it("creates only one of two new case variants of a folder", () => {
+		expect(
+			summary(
+				plan([folder("A"), file("A/n.md"), folder("a"), file("a/n.md")], []),
+			),
+		).toEqual([
+			"mkdir remote A",
+			"upload A/n.md (new)",
+			"conflict a (name-collision, copy local)",
+		]);
+	});
+});
+
+describe("planSync: listings", () => {
+	it("creates unlisted parent folders of listed entries", () => {
+		expect(summary(plan([], [file("a/b/x.md")]))).toEqual([
+			"mkdir local a",
+			"mkdir local a/b",
+			"download a/b/x.md (new)",
+		]);
+	});
+
+	it("marks folder deletions as only-if-empty", () => {
+		const a = file("dir/a.md");
+		const actions = plan([folder("dir"), a], [], { "dir/a.md": synced(a, a) });
+		expect(
+			actions.map((x) => x.type === "delete" && [x.kind, x.onlyIfEmpty]),
+		).toEqual([
+			["file", false],
+			["folder", true],
+		]);
+	});
+
+	it("plans no deletions, restores or cleanups from an incomplete listing", () => {
+		const a = file("dir/a.md");
+		const b = file("dir/b.md");
+		const c = file("c.md");
+		const state = {
+			"dir/a.md": synced(a, a),
+			"dir/b.md": synced(b, b),
+			"dir/gone.md": synced(b, b),
+			"c.md": synced(c, c),
+		};
+		const local = [folder("dir"), a, file("dir/b.md", { size: 1 }), c];
+		expect(summary(plan(local, [], state))).toEqual([
+			"mkdir remote dir",
+			"upload dir/b.md (restore)",
+			"delete local dir/a.md",
+			"delete local c.md",
+			"forget dir/gone.md",
+		]);
+		expect(
+			summary(plan(local, [], state, { incomplete: { remote: ["Dir"] } })),
+		).toEqual(["mkdir remote dir", "delete local c.md"]);
+		// Creating folders is idempotent, so it is still planned.
+		expect(
+			summary(plan(local, [], state, { incomplete: { remote: [""] } })),
+		).toEqual(["mkdir remote dir"]);
+	});
+
+	it("still copies new files into an incompletely listed side", () => {
+		expect(
+			summary(plan([file("n.md")], [], {}, { incomplete: { remote: [""] } })),
+		).toEqual(["upload n.md (new)"]);
 	});
 });

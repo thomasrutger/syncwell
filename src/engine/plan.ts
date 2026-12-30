@@ -12,7 +12,7 @@
  * |-----------|-----------|-----------------------------------------|
  * | changed   | unchanged | upload                                  |
  * | unchanged | changed   | download                                |
- * | changed   | changed   | link if identical, else conflict        |
+ * | changed   | changed   | link if equal hashes, else conflict     |
  * | deleted   | unchanged | delete remotely (to trash)              |
  * | unchanged | deleted   | delete locally (to trash)               |
  * | deleted   | changed   | restore the remote version (download)   |
@@ -20,21 +20,29 @@
  *
  * Without a state record (first sync, or a new file) a file on one side is
  * copied to the other; a file on both sides is linked when its content is
- * known to be identical and is a keep-both conflict otherwise, including when
- * equality is uncertain. Nothing is ever overwritten or deleted on a guess,
- * and every delete goes to the trash.
+ * known to be identical (see {@link sameContent}) and is a keep-both conflict
+ * otherwise, including when equality is uncertain. Two independent edits are
+ * only linked when their hashes are equal: equal size and mtime say nothing
+ * about two edits. Nothing is ever overwritten or deleted on a guess, and
+ * every delete goes to the trash.
  *
  * Folders are not recorded in the state. A folder that exists on one side
  * only is created on the other side, unless the state shows it was synced
  * before (it has recorded descendants) and every entry in it is deleted by
  * this plan: then it was deleted on the other side and is deleted here too,
- * after its children.
+ * after its children, and only if it is empty by then. Ancestor folders
+ * missing from a listing are assumed to exist on that side.
+ *
+ * Deletions are inferred from absence, so listings must be complete: the
+ * engine must abort rather than plan on a listing error, and must pass
+ * subtrees it could not list fully as {@link PlanInput.incomplete}.
  *
  * Paths are compared after {@link normalisePath} (so NFC/NFD differences
  * match) and grouped by {@link pathKey}, so names differing only in case are
  * treated as the same file and renamed to agree. Where a side holds several
- * names with the same key, they are matched exactly and anything that would
- * create a second such name on the other side becomes a conflict.
+ * names with the same key, they are matched exactly and at most one name per
+ * key is created on a side that may be case-insensitive: every other variant
+ * becomes a `name-collision` conflict (a folder's subtree is then skipped).
  */
 
 import {
@@ -52,9 +60,13 @@ export type Side = "local" | "remote";
 
 /** Input of {@link planSync}. */
 export interface PlanInput {
-	/** Every local entry below the root (e.g. from `listTree`). */
+	/**
+	 * Every local entry below the root (e.g. from `listTree`). Must be
+	 * complete except for the subtrees in {@link incomplete}: anything
+	 * missing that the state records is planned as deleted on this side.
+	 */
 	local: readonly Entry[];
-	/** Every remote entry below the root. */
+	/** Every remote entry below the root; complete like {@link local}. */
 	remote: readonly Entry[];
 	/** The last synced state, e.g. `SyncState.entries()`; empty on first sync. */
 	state: Iterable<readonly [string, SyncedFile]>;
@@ -62,6 +74,12 @@ export interface PlanInput {
 	localMtimePrecisionMs: number;
 	/** `mtimePrecisionMs` of the remote backend. */
 	remoteMtimePrecisionMs: number;
+	/**
+	 * Per side, folders whose subtree was not fully listed (`""` for the
+	 * whole side). Absence below them proves nothing: no deletion, restore
+	 * or state cleanup is planned from it, and no folder there is deleted.
+	 */
+	incomplete?: Partial<Record<Side, readonly string[]>>;
 }
 
 /**
@@ -166,13 +184,18 @@ export interface ConflictAction {
 	copySide: Side;
 	local: Entry | null;
 	remote: Entry | null;
+	/**
+	 * Both are files of equal size without comparable hashes, so the content
+	 * may be identical: the executor may compare the bytes and record a link
+	 * instead of keeping both.
+	 */
+	mayBeIdentical: boolean;
 }
 
 /**
  * Moves a file or folder on `side` to the trash and forgets its state
  * record. Never a permanent delete. A folder is planned for deletion only
- * after all its listed children; the executor must still skip it unless it
- * is empty at that time.
+ * after all its listed children and carries `onlyIfEmpty`.
  */
 export interface DeleteAction {
 	type: "delete";
@@ -182,6 +205,11 @@ export interface DeleteAction {
 	/** The entry as listed; usable as precondition. */
 	entry: Entry;
 	trash: true;
+	/**
+	 * Set for folders: delete only if the folder is empty when the action
+	 * runs (unlisted or ignored children may remain); never recursively.
+	 */
+	onlyIfEmpty: boolean;
 }
 
 /** Drops a state record whose path is gone on both sides or superseded. */
@@ -253,6 +281,18 @@ export function sameContent(
 	return Math.abs(local.mtime - remote.mtime) < tolerance;
 }
 
+/**
+ * Whether two files both carry comparable hashes that are equal. The only
+ * proof of equality for two files that both changed since the last sync.
+ */
+export function equalHashes(local: Entry, remote: Entry): boolean {
+	return (
+		local.size === remote.size &&
+		comparableHashes(local.hash, remote.hash) &&
+		local.hash === remote.hash
+	);
+}
+
 function comparableHashes(a?: string, b?: string): boolean {
 	return (
 		a !== undefined && b !== undefined && hashAlgorithm(a) === hashAlgorithm(b)
@@ -299,6 +339,14 @@ interface PendingFolder {
 
 type PerSide<T> = Record<Side, T>;
 
+/** Collision tracking for a key with several names (see `planExact`). */
+interface NameClaims {
+	/** Whether creating the path on `side` would add a second name there. */
+	collides(side: Side): boolean;
+	/** Records that the plan creates the path on `side`. */
+	claim(side: Side): void;
+}
+
 class Planner {
 	private readonly precision: PerSide<number>;
 	private readonly groups = new Map<string, Group>();
@@ -321,11 +369,17 @@ class Planner {
 		remote: new Set(),
 	};
 	private readonly pendingFolders: PendingFolder[] = [];
+	/** Keys of the subtrees that were not fully listed, per side. */
+	private readonly incomplete: PerSide<string[]>;
 
 	constructor(input: PlanInput) {
 		this.precision = {
 			local: Math.max(1, input.localMtimePrecisionMs),
 			remote: Math.max(1, input.remoteMtimePrecisionMs),
+		};
+		this.incomplete = {
+			local: (input.incomplete?.local ?? []).map(pathKey),
+			remote: (input.incomplete?.remote ?? []).map(pathKey),
 		};
 		for (const side of SIDES) this.addEntries(side, input[side]);
 		this.addState(input.state);
@@ -373,6 +427,35 @@ class Planner {
 			seen.add(path);
 			this.group(pathKey(path))[side].push({ ...entry, path });
 		}
+		// A listed entry proves its ancestors exist, even if unlisted.
+		for (const path of [...seen]) {
+			for (
+				let p = parentPath(path);
+				p !== "" && !seen.has(p);
+				p = parentPath(p)
+			) {
+				seen.add(p);
+				this.group(pathKey(p))[side].push({
+					path: p,
+					kind: "folder",
+					size: 0,
+					mtime: 0,
+				});
+			}
+		}
+	}
+
+	/** Whether absence of `path` on `side` proves nothing (not fully listed). */
+	private unknown(side: Side, path: string): boolean {
+		const key = pathKey(path);
+		return this.incomplete[side].some(
+			(prefix) =>
+				prefix === "" || key === prefix || key.startsWith(`${prefix}/`),
+		);
+	}
+
+	private unknownEither(path: string): boolean {
+		return this.unknown("local", path) || this.unknown("remote", path);
 	}
 
 	private addState(state: Iterable<readonly [string, SyncedFile]>): void {
@@ -452,7 +535,7 @@ class Planner {
 	): void {
 		const any = local ?? remote;
 		if (!any) {
-			if (state) this.forget(state.path);
+			if (state && !this.unknownEither(state.path)) this.forget(state.path);
 			return;
 		}
 		const localName = local && baseName(local.path);
@@ -495,30 +578,42 @@ class Planner {
 		this.planPair(key, target, entries.local, entries.remote, state);
 	}
 
-	/** Several names share the key: match exact paths, never merge them. */
+	/**
+	 * Several names share the key: match exact paths, never merge them. Each
+	 * side may be case-insensitive, so at most one name per key is created
+	 * where none exists: the one with a state record, else the first in
+	 * path order. Every other variant becomes a `name-collision` conflict.
+	 */
 	private planExact(
 		key: string,
 		lists: PerSide<Entry[]>,
 		states: StateRecord[],
 	): void {
-		const paths = new Set<string>([
-			...lists.local.map((e) => e.path),
-			...lists.remote.map((e) => e.path),
-			...states.map((r) => r.path),
-		]);
-		for (const path of [...paths].sort(compare)) {
+		const claimed: PerSide<Set<string>> = {
+			local: new Set(lists.local.map((e) => e.path)),
+			remote: new Set(lists.remote.map((e) => e.path)),
+		};
+		const recorded = new Set(states.map((r) => r.path));
+		const paths = [
+			...new Set([...claimed.local, ...claimed.remote, ...recorded]),
+		].sort(
+			(a, b) =>
+				Number(recorded.has(b)) - Number(recorded.has(a)) || compare(a, b),
+		);
+		for (const path of paths) {
 			const local = lists.local.find((e) => e.path === path);
 			const remote = lists.remote.find((e) => e.path === path);
 			const state = states.find((r) => r.path === path);
-			const collides = (side: Side) => lists[side].some((e) => e.path !== path);
-			this.planPair(key, path, local, remote, state, collides);
+			this.planPair(key, path, local, remote, state, {
+				collides: (side) => [...claimed[side]].some((p) => p !== path),
+				claim: (side) => claimed[side].add(path),
+			});
 		}
 	}
 
 	/**
-	 * Plans one path whose entries already sit at `path`. `collides(side)`
-	 * tells whether creating `path` on `side` would add a second name with
-	 * the same key there.
+	 * Plans one path whose entries already sit at `path`. `claims` is set
+	 * when other names share the key.
 	 */
 	private planPair(
 		key: string,
@@ -526,11 +621,11 @@ class Planner {
 		local: Entry | undefined,
 		remote: Entry | undefined,
 		state: StateRecord | undefined,
-		collides?: (side: Side) => boolean,
+		claims?: NameClaims,
 	): void {
 		const any = local ?? remote;
 		if (!any) {
-			if (state) this.forget(state.path);
+			if (state && !this.unknownEither(state.path)) this.forget(state.path);
 			return;
 		}
 		if (local && remote && local.kind !== remote.kind) {
@@ -545,7 +640,7 @@ class Planner {
 				return;
 			}
 			const side: Side = local ? "local" : "remote";
-			if (collides?.(otherSide(side))) {
+			if (claims?.collides(otherSide(side))) {
 				this.conflict(
 					path,
 					"name-collision",
@@ -557,17 +652,25 @@ class Planner {
 				this.present[side].push(path);
 				return;
 			}
+			claims?.claim(otherSide(side));
 			this.pendingFolders.push({ key, path, side, entry: any });
 			return;
 		}
 
+		if (local) this.present.local.push(path);
+		if (remote) this.present.remote.push(path);
+		const missing: Side = local ? "remote" : "local";
+		if (state && !(local && remote) && this.unknown(missing, path)) {
+			// Not listed on a side that was not fully listed: maybe not gone.
+			return;
+		}
 		let action = this.planFile(path, local, remote, state?.file);
-		if (
-			collides &&
-			(action?.type === "upload" || action?.type === "download")
-		) {
+		if (action?.type === "upload" || action?.type === "download") {
 			const to: Side = action.type === "upload" ? "remote" : "local";
-			if (!entryOn(to, local, remote) && collides(to)) {
+			const creates = claims && !entryOn(to, local, remote);
+			if (creates && !claims.collides(to)) {
+				claims.claim(to);
+			} else if (creates) {
 				const from = otherSide(to);
 				action = conflictAction(
 					path,
@@ -585,8 +688,6 @@ class Planner {
 			this.actions.push(action);
 			if (action.type === "delete") this.deleted[action.side].add(path);
 		}
-		if (local) this.present.local.push(path);
-		if (remote) this.present.remote.push(path);
 		if (state && state.path !== path) this.forget(state.path);
 	}
 
@@ -619,7 +720,8 @@ class Planner {
 				return { type: "upload", path, reason: "changed", local, remote };
 			if (!localChanged)
 				return { type: "download", path, reason: "changed", remote, local };
-			return this.same(local, remote)
+			// Matching size and mtime prove nothing about two independent edits.
+			return equalHashes(local, remote)
 				? { type: "link", path, local, remote }
 				: conflictAction(path, "both-changed", "local", local, remote);
 		}
@@ -675,7 +777,7 @@ class Planner {
 		for (const folder of folders) {
 			const { side, path } = folder;
 			const syncedBefore = this.stateFolderKeys.has(folder.key);
-			if (syncedBefore && !alive[side].has(path)) {
+			if (syncedBefore && !alive[side].has(path) && !this.unknownEither(path)) {
 				this.actions.push(deleteAction(side, folder.entry));
 			} else {
 				this.actions.push({ type: "mkdir", side: otherSide(side), path });
@@ -710,7 +812,20 @@ function conflictAction(
 	local: Entry | null,
 	remote: Entry | null,
 ): ConflictAction {
-	return { type: "conflict", path, reason, copySide, local, remote };
+	const mayBeIdentical =
+		local?.kind === "file" &&
+		remote?.kind === "file" &&
+		local.size === remote.size &&
+		!comparableHashes(local.hash, remote.hash);
+	return {
+		type: "conflict",
+		path,
+		reason,
+		copySide,
+		local,
+		remote,
+		mayBeIdentical,
+	};
 }
 
 function deleteAction(side: Side, entry: Entry): DeleteAction {
@@ -721,6 +836,7 @@ function deleteAction(side: Side, entry: Entry): DeleteAction {
 		path: entry.path,
 		entry,
 		trash: true,
+		onlyIfEmpty: entry.kind === "folder",
 	};
 }
 
